@@ -6,6 +6,14 @@ Run `task release:bump -- X.Y.Z` to turn "Unreleased" into a version.
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-03
+
+### Added
+- Server: repositories can be stored in a folder of your choice.
+  - `repos_dir` in `config.toml` (or `ARMAXSYNC_REPOS_DIR`) sets the default parent folder.
+  - Upload/push and mirror repositories can have a storage folder of their own, chosen when you create them. Files already in that folder become the first revision, so a mirror created on top of an old copy only downloads what differs.
+- Server: **Move storage** moves a repository to another folder, or back to the default one, while players keep downloading.
+
 ## [0.2.1] - 2026-11-20
 
 ### Fixed

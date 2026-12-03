@@ -39,6 +39,17 @@ Ways to get content into a repository:
 - **Mirror**: pull another ArmA3Sync or ArmaXSync repository, on demand or on a cron schedule.
 - **External folder**: point a repository at an existing folder (edited over SFTP or SMB) and rebuild.
 
+Where the files are stored:
+- By default, in `<data_dir>/repos/<slug>`. Set `repos_dir` in `config.toml` (or `ARMAXSYNC_REPOS_DIR`) to use another parent folder, for example a larger disk. Changing `repos_dir` later does not move existing repositories.
+- **Storage folder**: an upload/push or mirror repository can have a folder of its own (*New repository → Storage folder*).
+  - Files already in the folder are adopted as the first revision.
+  - A mirror created on top of an old copy only downloads what differs.
+- **Move storage** (*Settings → Storage → Move…*) moves an existing repository to another folder, or back to the default one.
+  - Same disk: the folder is renamed.
+  - Different disk: the files are copied and verified first.
+  - Players keep downloading during the move. Uploads and pushes wait until it finishes.
+- A repository stored outside the data folder keeps its staging area in `<folder>/.axs/work`, so publishing only renames files on the same disk. That folder is never served or published.
+
 ## Quick start: players (CLI)
 
 ```sh

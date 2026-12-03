@@ -15,10 +15,14 @@ services:
       # ARMAXSYNC_BANDWIDTH_LIMIT: "50000000"            # bytes/s
       # Your reverse proxy's network, so statistics see real player addresses:
       # ARMAXSYNC_TRUSTED_PROXIES: "127.0.0.1,::1,172.16.0.0/12"
+      # Keep repositories outside the data volume (mount the folder below):
+      # ARMAXSYNC_REPOS_DIR: "/srv/repos"
     volumes:
       - armaxsync-data:/data
-      # External repositories: mount existing mod folders read-write
+      # External repositories and repository storage folders: mount the host
+      # folders read-write and enter the container path (/srv/mods) in the UI.
       # - /srv/arma/mods:/srv/mods
+      # - /mnt/bigdisk/armaxsync-repos:/srv/repos
     # labels:
     #   com.centurylinklabs.watchtower.enable: "true"
 

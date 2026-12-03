@@ -41,7 +41,25 @@ export type RepoSettings = {
   max_downloads: number;
   listed: boolean;
 };
-export type RepoDetail = RepoSummary & { settings: RepoSettings; path: string | null; created_at: number };
+export type RepoDetail = RepoSummary & {
+  settings: RepoSettings;
+  /** Folder the content is stored in. */
+  path: string | null;
+  /** default = <repos_dir>/<slug>, custom = its own folder, external = edited outside the server. */
+  storage: "default" | "custom" | "external";
+  /** Where default storage puts this repository. */
+  default_path: string;
+  /** A "Move storage" job is running. */
+  relocating: boolean;
+  created_at: number;
+};
+
+/** What a candidate storage folder holds. */
+export type StorageInfo = { path: string; exists: boolean; empty: boolean; files: number; bytes: number; repository: boolean };
+export type StorageCheck = { ok: true; info: StorageInfo } | { ok: false; error: string };
+/** Validate a storage folder: "create" adopts existing content, "relocate" needs an empty folder. */
+export const checkStorage = (path: string, slug: string | undefined, purpose: "create" | "relocate" = "create") =>
+  post<StorageCheck>("/storage/check", { path, slug, purpose });
 
 export type Job = {
   id: number;
@@ -280,5 +298,6 @@ export const jobKinds: Record<string, string> = {
   mirror: "Mirror pull",
   gc: "Housekeeping",
   self_update: "Server update",
+  relocate: "Move storage",
 };
 export const jobLabel = (k: string) => jobKinds[k] ?? k;

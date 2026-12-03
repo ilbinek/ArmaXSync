@@ -35,6 +35,8 @@ pub fn routes() -> Router<Shared> {
         .route("/repos/{slug}/tree", get(tree))
         .route("/repos/{slug}/build", post(build))
         .route("/repos/{slug}/mirror", post(mirror))
+        .route("/repos/{slug}/relocate", post(relocate))
+        .route("/storage/check", post(check_storage))
 }
 
 pub fn valid_slug(s: &str) -> bool {
@@ -123,7 +125,8 @@ pub struct NewRepo {
     pub game: GameId,
     #[serde(default)]
     pub mode: RepoMode,
-    /// Existing folder for `external` repositories.
+    /// Existing folder for `external` repositories; optional storage folder
+    /// for `managed` ones (existing content is adopted).
     pub path: Option<String>,
     #[serde(default)]
     pub settings: Option<RepoSettings>,
@@ -143,20 +146,42 @@ pub async fn create_repo(
     if n.name.trim().is_empty() {
         return Err(ApiError::bad("name is required"));
     }
-    if n.mode == RepoMode::External {
-        let path = n
-            .path
-            .as_deref()
-            .ok_or_else(|| ApiError::bad("external repositories need a path"))?;
-        if !std::path::Path::new(path).is_dir() {
-            return Err(ApiError::bad(format!(
-                "{path} is not a folder on the server"
-            )));
-        }
-    }
     if repo_by_slug(&state.db, &slug).await?.is_some() {
         return Err(ApiError::conflict("a repository with this slug exists"));
     }
+    let requested = n.path.as_deref().map(str::trim).filter(|p| !p.is_empty());
+    let path: Option<String> = match (n.mode, requested) {
+        (RepoMode::External, None) => {
+            return Err(ApiError::bad("external repositories need a path"))
+        }
+        (RepoMode::External, Some(path)) => {
+            if !std::path::Path::new(path).is_dir() {
+                return Err(ApiError::bad(format!(
+                    "{path} is not a folder on the server"
+                )));
+            }
+            Some(path.to_owned())
+        }
+        (RepoMode::Managed, None) => None,
+        (RepoMode::Managed, Some(path)) => {
+            let info = crate::storage::check_path_async(
+                state,
+                path,
+                Some(&slug),
+                crate::storage::Purpose::Create,
+            )
+            .await
+            .map_err(ApiError::bad)?;
+            let default = crate::state::absolute(&state.default_root(&slug));
+            if std::path::Path::new(&info.path) == default {
+                None
+            } else {
+                std::fs::create_dir_all(&info.path)
+                    .map_err(|e| ApiError::bad(format!("cannot create {}: {e}", info.path)))?;
+                Some(info.path)
+            }
+        }
+    };
     let settings = n.settings.unwrap_or_default();
     let js = serde_json::to_string(&settings).map_err(ApiError::internal)?;
     let (s2, name, desc, game, mode, path) = (
@@ -169,7 +194,7 @@ pub async fn create_repo(
         } else {
             "managed"
         },
-        n.path.clone().filter(|_| n.mode == RepoMode::External),
+        path,
     );
     state
         .db
@@ -189,7 +214,7 @@ pub async fn create_repo(
         p,
         "repo.create",
         Some(&slug),
-        Some(serde_json::json!({"mode": mode})),
+        Some(serde_json::json!({"mode": mode, "path": rec.path})),
         None,
     )
     .await;
@@ -216,7 +241,14 @@ struct RepoDetail {
     #[serde(flatten)]
     summary: RepoSummary,
     settings: RepoSettings,
+    /// Folder the content is stored in.
     path: Option<String>,
+    /// `default` (`<repos_dir>/<slug>`), `custom` or `external`.
+    storage: &'static str,
+    /// Where `default` storage puts this repository.
+    default_path: String,
+    /// A "Move storage" job is running.
+    relocating: bool,
     created_at: i64,
 }
 
@@ -234,11 +266,12 @@ async fn detail(
     Ok(Json(RepoDetail {
         summary: summary(&state, &rt),
         settings,
-        path: r
-            .path
-            .as_ref()
-            .map(|p| p.display().to_string())
-            .or_else(|| Some(rt.root.display().to_string())),
+        path: Some(rt.root().display().to_string()),
+        storage: crate::storage::storage_kind(&r),
+        default_path: crate::state::absolute(&state.default_root(&r.slug))
+            .display()
+            .to_string(),
+        relocating: rt.is_relocating(),
         created_at: r.created_at,
     }))
 }
@@ -369,7 +402,9 @@ async fn remove(
     let _ = crate::stats::forget_repo(&state, id).await;
     state.repos.write().unwrap().remove(&slug);
     if q.delete_files && r.mode == RepoMode::Managed {
-        let _ = std::fs::remove_dir_all(&rt.root);
+        let _ = std::fs::remove_dir_all(rt.root());
+        let _ = std::fs::remove_dir_all(state.cfg.staging_dir().join(&slug));
+        let _ = std::fs::remove_dir_all(state.cfg.trash_dir().join(&slug));
     }
     let _ = std::fs::remove_file(state.cache_path(&slug));
     crate::audit::record(
@@ -757,11 +792,11 @@ async fn tree(
 ) -> ApiResult<Json<Vec<TreeEntry>>> {
     let rt = manage(&state, &p, &slug)?;
     let dir = if q.path.trim_matches('/').is_empty() {
-        rt.root.clone()
+        rt.root()
     } else {
         let rel = axs_model::paths::sanitize_rel_path(&q.path)
             .ok_or_else(|| ApiError::bad("bad path"))?;
-        axs_model::paths::join_rel(&rt.root, &rel)
+        axs_model::paths::join_rel(&rt.root(), &rel)
     };
     let entries = tokio::task::spawn_blocking(move || -> std::io::Result<Vec<TreeEntry>> {
         let mut out = vec![];
@@ -865,6 +900,109 @@ async fn mirror(
     )
     .await;
     Ok((StatusCode::ACCEPTED, Json(serde_json::json!({"job": job}))))
+}
+
+#[derive(Deserialize)]
+struct RelocateReq {
+    /// New storage folder; null or empty = the default folder.
+    path: Option<String>,
+}
+
+async fn relocate(
+    State(state): State<Shared>,
+    p: Principal,
+    Path(slug): Path<String>,
+    Json(req): Json<RelocateReq>,
+) -> ApiResult<(StatusCode, Json<serde_json::Value>)> {
+    p.require_admin()?;
+    let rt = runtime(&state, &slug)?;
+    let rec = rt.record();
+    if rec.mode != RepoMode::Managed {
+        return Err(ApiError::bad(
+            "external repositories are not stored by the server; point them at another folder by recreating them",
+        ));
+    }
+    if rt.is_relocating() {
+        return Err(ApiError::conflict("the repository is already being moved"));
+    }
+    let to = req
+        .path
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+    // Validate now for a direct error; the job checks again when it starts.
+    match &to {
+        Some(path) => {
+            crate::storage::check_path_async(
+                &state,
+                path,
+                Some(&slug),
+                crate::storage::Purpose::Relocate,
+            )
+            .await
+            .map_err(ApiError::bad)?;
+        }
+        None if rec.path.is_none() => {
+            return Err(ApiError::bad(
+                "the repository is already in its default folder",
+            ))
+        }
+        None => {}
+    }
+    let job = JobManager::submit(
+        &state,
+        JobKind::Relocate { to: to.clone() },
+        Some(rec.id),
+        Some(p.user_id),
+    )
+    .await?;
+    crate::audit::record(
+        &state,
+        Some(&p),
+        "repo.relocate",
+        Some(&slug),
+        Some(serde_json::json!({"to": to, "job": job})),
+        None,
+    )
+    .await;
+    Ok((StatusCode::ACCEPTED, Json(serde_json::json!({"job": job}))))
+}
+
+#[derive(Deserialize)]
+struct CheckStorageReq {
+    path: String,
+    /// Repository the folder is for (an existing one when moving).
+    #[serde(default)]
+    slug: Option<String>,
+    /// `create` (default; existing content is adopted) or `relocate`.
+    #[serde(default)]
+    purpose: Option<String>,
+}
+
+/// Validate a storage folder and describe what it holds.
+async fn check_storage(
+    State(state): State<Shared>,
+    p: Principal,
+    Json(req): Json<CheckStorageReq>,
+) -> ApiResult<Json<serde_json::Value>> {
+    p.require_admin()?;
+    let purpose = match req.purpose.as_deref() {
+        Some("relocate") => crate::storage::Purpose::Relocate,
+        _ => crate::storage::Purpose::Create,
+    };
+    let st = state.clone();
+    let slug = req
+        .slug
+        .map(|s| s.trim().to_lowercase())
+        .filter(|s| !s.is_empty());
+    let r = tokio::task::spawn_blocking(move || {
+        crate::storage::check_path(&st, &req.path, slug.as_deref(), purpose)
+    })
+    .await
+    .map_err(ApiError::internal)?;
+    Ok(Json(match r {
+        Ok(info) => serde_json::json!({"ok": true, "info": info}),
+        Err(e) => serde_json::json!({"ok": false, "error": e}),
+    }))
 }
 
 // ----------------------------------------------------------------- public ----

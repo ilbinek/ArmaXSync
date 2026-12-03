@@ -1,9 +1,10 @@
 <script lang="ts">
   import { onMount } from "svelte";
-  import { Section, Field, Switch, SegmentedControl, TagListInput, PasswordInput, SaveBar, Button, Alert, useUnsavedGuard, snapshot, toast, errorText } from "@axs/kit";
-  import { Info, Download, FolderX, Server as ServerIcon, Plus, X, Lock, Globe } from "@lucide/svelte";
+  import { Section, Field, Switch, SegmentedControl, TagListInput, PasswordInput, SaveBar, Button, Alert, Badge, useUnsavedGuard, snapshot, toast, errorText } from "@axs/kit";
+  import { Info, Download, FolderX, Server as ServerIcon, Plus, X, Lock, Globe, HardDrive, FolderInput } from "@lucide/svelte";
   import { get, patch, type RepoDetail, type RepoSettings, type ServerDef } from "../../api";
-  import { openJob } from "../../session.svelte";
+  import { openJob, isAdmin } from "../../session.svelte";
+  import MoveStorage from "../../components/MoveStorage.svelte";
 
   let { repo, onsaved }: { repo: RepoDetail; onsaved: () => void } = $props();
 
@@ -21,6 +22,7 @@
   let error = $state<string | null>(null);
   let creds = $state<number | null>(null);
   let mbps = $state(0);
+  let moving = $state(false);
   $effect.pre(() => {
     mbps = form.settings.bandwidth_limit / 1e6;
   });
@@ -112,6 +114,22 @@
     </Field>
   </Section>
 
+  <Section title="Storage" icon={HardDrive} description="Where the repository's files are kept on the server.">
+    {#snippet actions()}
+      {#if repo.mode === "managed" && isAdmin()}
+        <Button size="sm" icon={FolderInput} disabled={repo.relocating} onclick={() => (moving = true)}>Move…</Button>
+      {/if}
+    {/snippet}
+    <div class="row tight">
+      <code class="path">{repo.path}</code>
+      {#if repo.storage === "custom"}<Badge>Own folder</Badge>{:else if repo.storage === "default"}<Badge plain>Default location</Badge>{:else}<Badge plain>Existing folder</Badge>{/if}
+      {#if repo.relocating}<Badge tone="accent" dot pulse>Moving</Badge>{/if}
+    </div>
+    {#if repo.mode === "external"}
+      <p class="small muted">Edited outside the server (SFTP/SMB). Rebuild after changes.</p>
+    {/if}
+  </Section>
+
   <Section title="Game servers" icon={ServerIcon} description="Offered to players in the desktop app (join with one click).">
     {#each form.settings.servers as srv, i}
       <div class="srv card raised">
@@ -135,6 +153,8 @@
     <div><Button size="sm" icon={Plus} onclick={() => form.settings.servers.push({ name: "", host: "", port: 2302, password: null, modset: null })}>Add server</Button></div>
   </Section>
 
+  <MoveStorage bind:open={moving} {repo} />
+
   <SaveBar {dirty} {saving} {error} onsave={save} ondiscard={() => (form = JSON.parse(saved))} />
 </div>
 
@@ -144,4 +164,5 @@
   .srvgrid { display: grid; grid-template-columns: 1.2fr 1.4fr 90px 1fr 1.2fr; gap: 10px; }
   @media (max-width: 900px) { .srvgrid { grid-template-columns: 1fr 1fr; } }
   .rm { position: absolute; top: 8px; right: 8px; }
+  .path { word-break: break-all; }
 </style>

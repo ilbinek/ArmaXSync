@@ -24,6 +24,8 @@ pub enum JobKind {
     Gc,
     /// Download, verify and stage a server update.
     SelfUpdate { version: String },
+    /// Move a repository's content to another folder (None = default folder).
+    Relocate { to: Option<String> },
 }
 
 impl JobKind {
@@ -34,6 +36,7 @@ impl JobKind {
             JobKind::Mirror => "mirror",
             JobKind::Gc => "gc",
             JobKind::SelfUpdate { .. } => "self_update",
+            JobKind::Relocate { .. } => "relocate",
         }
     }
 }
@@ -288,6 +291,15 @@ async fn run(
         ),
         None => None,
     };
+    if let (Some(rt), JobKind::Build | JobKind::Publish { .. } | JobKind::Mirror) = (&rt, kind) {
+        let root = rt.root();
+        if !root.is_dir() {
+            anyhow::bail!(
+                "the storage folder {} is missing (unmounted disk?)",
+                root.display()
+            );
+        }
+    }
     match kind {
         JobKind::Build => crate::publish::build_job(state, &rt.unwrap(), ctx).await,
         JobKind::Publish { changeset } => {
@@ -296,5 +308,8 @@ async fn run(
         JobKind::Mirror => crate::mirror::mirror_job(state, &rt.unwrap(), ctx).await,
         JobKind::Gc => crate::publish::gc_job(state, ctx).await,
         JobKind::SelfUpdate { version } => crate::updates::install_job(state, version, ctx).await,
+        JobKind::Relocate { to } => {
+            crate::storage::relocate_job(state, &rt.unwrap(), to.as_deref(), ctx).await
+        }
     }
 }

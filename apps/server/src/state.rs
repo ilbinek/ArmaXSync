@@ -1,8 +1,8 @@
 //! Shared server state and the repository model.
 
 use std::collections::HashMap;
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 
 use arc_swap::ArcSwap;
@@ -215,7 +215,8 @@ impl Published {
 /// Runtime handles of one repository.
 pub struct RepoRuntime {
     pub record: ArcSwap<RepoRecord>,
-    pub root: PathBuf,
+    /// Content folder (swapped by "Move storage" under the commit lock).
+    root_path: ArcSwap<PathBuf>,
     pub published: ArcSwap<Published>,
     /// Held exclusively while content is being swapped into place.
     pub commit_lock: RwLock<()>,
@@ -225,12 +226,38 @@ pub struct RepoRuntime {
     pub requests: AtomicU64,
     pub files_served: AtomicU64,
     pub credentials: ArcSwap<Vec<Credential>>,
+    /// Set while the storage folder is being moved: content changes are refused.
+    pub relocating: AtomicBool,
 }
 
 impl RepoRuntime {
     pub fn record(&self) -> Arc<RepoRecord> {
         self.record.load_full()
     }
+
+    /// Content folder of the repository.
+    pub fn root(&self) -> PathBuf {
+        PathBuf::clone(&self.root_path.load())
+    }
+
+    /// Point the repository at a new content folder. Callers hold the
+    /// commit lock exclusively.
+    pub fn set_root(&self, root: PathBuf) {
+        self.root_path.store(Arc::new(root));
+    }
+
+    pub fn is_relocating(&self) -> bool {
+        self.relocating.load(Ordering::Acquire)
+    }
+}
+
+/// Work folder inside a repository stored outside the data folder: staging
+/// and trash live next to the content, so publishing only renames files.
+pub const WORK_DIR: &str = "work";
+
+/// Lexically absolute form of `p` (relative to the current directory).
+pub fn absolute(p: &Path) -> PathBuf {
+    std::path::absolute(p).unwrap_or_else(|_| p.to_path_buf())
 }
 
 pub struct AppState {
@@ -261,12 +288,51 @@ impl AppState {
         v
     }
 
-    /// Content folder of a repository.
+    /// Content folder of a repository: its own storage folder (external or
+    /// custom), otherwise `<repos_dir>/<slug>`.
     pub fn repo_root(&self, r: &RepoRecord) -> PathBuf {
-        match (r.mode, &r.path) {
-            (RepoMode::External, Some(p)) => p.clone(),
-            _ => self.cfg.repos_dir().join(&r.slug),
+        match &r.path {
+            Some(p) => p.clone(),
+            None => self.default_root(&r.slug),
         }
+    }
+
+    pub fn default_root(&self, slug: &str) -> PathBuf {
+        self.cfg.repos_dir().join(slug)
+    }
+
+    /// `<root>/.axs/work` when the content is stored outside the data folder
+    /// (possibly another filesystem), else None (work folders in data_dir).
+    pub fn colocated_work(&self, root: &Path) -> Option<PathBuf> {
+        if absolute(root).starts_with(absolute(&self.cfg.data_dir)) {
+            None
+        } else {
+            Some(root.join(AXS_FOLDER).join(WORK_DIR))
+        }
+    }
+
+    /// Folder holding a repository's changeset staging folders.
+    pub fn staging_root_for(&self, slug: &str, root: &Path) -> PathBuf {
+        match self.colocated_work(root) {
+            Some(w) => w.join("staging"),
+            None => self.cfg.staging_dir().join(slug),
+        }
+    }
+
+    /// Folder holding a repository's trash (replaced/deleted files).
+    pub fn trash_root_for(&self, slug: &str, root: &Path) -> PathBuf {
+        match self.colocated_work(root) {
+            Some(w) => w.join("trash"),
+            None => self.cfg.trash_dir().join(slug),
+        }
+    }
+
+    pub fn staging_root(&self, rt: &RepoRuntime) -> PathBuf {
+        self.staging_root_for(&rt.record().slug, &rt.root())
+    }
+
+    pub fn trash_root(&self, rt: &RepoRuntime) -> PathBuf {
+        self.trash_root_for(&rt.record().slug, &rt.root())
     }
 
     pub fn cache_path(&self, slug: &str) -> PathBuf {
@@ -287,7 +353,42 @@ impl AppState {
 
     pub async fn make_runtime(&self, r: RepoRecord) -> anyhow::Result<Arc<RepoRuntime>> {
         let root = self.repo_root(&r);
-        std::fs::create_dir_all(&root)?;
+        if r.mode == RepoMode::Managed && !root.exists() && r.path.is_none() {
+            let had_content = self
+                .db
+                .call({
+                    let id = r.id;
+                    move |c| {
+                        c.query_row(
+                            "SELECT EXISTS(SELECT 1 FROM changesets WHERE repo_id=?1 AND status='published')",
+                            [id],
+                            |row| row.get::<_, bool>(0),
+                        )
+                    }
+                })
+                .await
+                .unwrap_or(false);
+            if had_content {
+                tracing::warn!(
+                    "repository {}: storage folder {} is missing; was repos_dir changed?                      Move the folder there or the repository starts out empty",
+                    r.slug,
+                    root.display()
+                );
+            }
+        }
+        if r.path.is_none() {
+            std::fs::create_dir_all(&root)
+                .map_err(|e| anyhow::anyhow!("cannot create {}: {e}", root.display()))?;
+        } else if !root.is_dir() {
+            // Never create a missing storage folder of its own: it may be an
+            // unmounted disk. Keep the server up; this repository serves
+            // nothing and refuses changes until the folder is back.
+            tracing::error!(
+                "repository {}: storage folder {} is missing",
+                r.slug,
+                root.display()
+            );
+        }
         let creds = self.load_credentials(r.id).await?;
         let published = Published::load(&root);
         let permits = if r.settings.max_downloads == 0 {
@@ -299,13 +400,14 @@ impl AppState {
             limiter: Arc::new(RateLimiter::new(r.settings.bandwidth_limit)),
             downloads: Arc::new(Semaphore::new(permits)),
             record: ArcSwap::from_pointee(r),
-            root,
+            root_path: ArcSwap::from_pointee(root),
             published: ArcSwap::from_pointee(published),
             commit_lock: RwLock::new(()),
             bytes_served: AtomicU64::new(0),
             requests: AtomicU64::new(0),
             files_served: AtomicU64::new(0),
             credentials: ArcSwap::from_pointee(creds),
+            relocating: AtomicBool::new(false),
         }))
     }
 
@@ -356,7 +458,7 @@ impl AppState {
     pub fn build_options(&self, rt: &RepoRuntime) -> axs_build::BuildOptions {
         let r = rt.record();
         let s = &r.settings;
-        let mut o = axs_build::BuildOptions::new(&rt.root, &r.name);
+        let mut o = axs_build::BuildOptions::new(rt.root(), &r.name);
         o.game = r.game;
         let creds = rt.credentials.load();
         let embed = creds

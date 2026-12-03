@@ -88,6 +88,27 @@ pub async fn load(state: &Shared, p: &Principal, id: i64) -> ApiResult<(Changese
     Ok(row)
 }
 
+/// Refuse content changes while the repository's storage is being moved.
+pub fn ensure_not_relocating(state: &Shared, slug: &str) -> ApiResult<()> {
+    match state.repo(slug) {
+        Some(rt) if rt.is_relocating() => Err(ApiError::conflict(
+            "the repository's storage folder is being moved; try again when the move has finished",
+        )),
+        _ => Ok(()),
+    }
+}
+
+/// [`load`] for handlers that change the changeset or its staged files.
+pub async fn load_for_edit(
+    state: &Shared,
+    p: &Principal,
+    id: i64,
+) -> ApiResult<(ChangesetOut, i64)> {
+    let row = load(state, p, id).await?;
+    ensure_not_relocating(state, &row.0.repo)?;
+    Ok(row)
+}
+
 async fn save_ops(state: &Shared, id: i64, ops: &[CsOp]) -> ApiResult<()> {
     let js = serde_json::to_string(ops).map_err(ApiError::internal)?;
     state
@@ -156,6 +177,7 @@ pub async fn create_changeset(
             "external repositories are edited on disk; use build instead",
         ));
     }
+    ensure_not_relocating(state, slug)?;
     let (rid, uid) = (rec.id, p.user_id);
     let base = n
         .base_revision
@@ -198,7 +220,7 @@ async fn discard(
     p: Principal,
     Path(id): Path<i64>,
 ) -> ApiResult<StatusCode> {
-    let (cs, _) = load(&state, &p, id).await?;
+    let (cs, _) = load_for_edit(&state, &p, id).await?;
     if cs.status != "draft" {
         return Err(ApiError::conflict(format!("changeset is {}", cs.status)));
     }
@@ -282,7 +304,7 @@ async fn remove_ops(
     Path(id): Path<i64>,
     Json(req): Json<RemoveOps>,
 ) -> ApiResult<Json<ChangesetOut>> {
-    let (mut cs, _) = load(&state, &p, id).await?;
+    let (mut cs, _) = load_for_edit(&state, &p, id).await?;
     if cs.status != "draft" {
         return Err(ApiError::conflict(format!("changeset is {}", cs.status)));
     }
@@ -310,7 +332,7 @@ async fn add_ops(
     Path(id): Path<i64>,
     Json(reqs): Json<Vec<OpReq>>,
 ) -> ApiResult<Json<ChangesetOut>> {
-    let (mut cs, _) = load(&state, &p, id).await?;
+    let (mut cs, _) = load_for_edit(&state, &p, id).await?;
     if cs.status != "draft" {
         return Err(ApiError::conflict(format!("changeset is {}", cs.status)));
     }
@@ -361,7 +383,7 @@ async fn add_ops(
             }
             OpReq::Copy { from, to } => stage_copy(
                 &state,
-                &rt.root,
+                &rt.root(),
                 &cs.repo,
                 id,
                 &mut cs.ops,
@@ -371,7 +393,7 @@ async fn add_ops(
             )?,
             OpReq::Move { from, to } => stage_copy(
                 &state,
-                &rt.root,
+                &rt.root(),
                 &cs.repo,
                 id,
                 &mut cs.ops,
@@ -492,7 +514,7 @@ async fn put_file(
     Path((id, path)): Path<(i64, String)>,
     req: Request,
 ) -> ApiResult<Json<serde_json::Value>> {
-    let (mut cs, _) = load(&state, &p, id).await?;
+    let (mut cs, _) = load_for_edit(&state, &p, id).await?;
     if cs.status != "draft" {
         return Err(ApiError::conflict(format!("changeset is {}", cs.status)));
     }
@@ -531,7 +553,7 @@ async fn extract_zip(
     Path(id): Path<i64>,
     Json(r): Json<ExtractReq>,
 ) -> ApiResult<Json<serde_json::Value>> {
-    let (mut cs, _) = load(&state, &p, id).await?;
+    let (mut cs, _) = load_for_edit(&state, &p, id).await?;
     if cs.status != "draft" {
         return Err(ApiError::conflict(format!("changeset is {}", cs.status)));
     }
@@ -637,7 +659,7 @@ async fn commit(
     body: Option<Json<CommitReq>>,
 ) -> ApiResult<(StatusCode, Json<serde_json::Value>)> {
     let req = body.map(|b| b.0).unwrap_or_default();
-    let (cs, repo_id) = load(&state, &p, id).await?;
+    let (cs, repo_id) = load_for_edit(&state, &p, id).await?;
     if cs.status != "draft" {
         return Err(ApiError::conflict(format!("changeset is {}", cs.status)));
     }

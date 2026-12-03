@@ -1,7 +1,8 @@
 <script lang="ts">
   import { Modal, Button, Field, SegmentedControl, Alert, toast, navigate, errorText } from "@axs/kit";
-  import { post } from "../api";
+  import { post, type StorageCheck } from "../api";
   import { openJob } from "../session.svelte";
+  import StorageField from "./StorageField.svelte";
 
   let { open = $bindable(false) }: { open?: boolean } = $props();
 
@@ -13,12 +14,16 @@
   let source = $state<"upload" | "mirror" | "external">("upload");
   let path = $state("");
   let mirror = $state("");
+  // Optional own storage folder for managed (upload / mirror) repositories.
+  let storage = $state("");
+  let storageCheck = $state<StorageCheck | null>(null);
+  let storageChecking = $state(false);
   let error = $state("");
   let busy = $state(false);
 
   $effect(() => {
     if (open) {
-      name = slug = description = path = mirror = error = "";
+      name = slug = description = path = mirror = storage = error = "";
       slugTouched = false;
       game = "arma3";
       source = "upload";
@@ -29,7 +34,8 @@
     if (!slugTouched) slug = auto(name);
   });
   const slugErr = $derived(slug && !/^[a-z0-9][a-z0-9-]*$/.test(slug) ? "Lowercase letters, digits and dashes" : null);
-  const valid = $derived(!!name.trim() && !!slug && !slugErr && (source !== "external" || !!path.trim()) && (source !== "mirror" || /^(https?|ftp):\/\//.test(mirror.trim())));
+  const storageOk = $derived(source === "external" || !storage.trim() || (!storageChecking && !!storageCheck?.ok));
+  const valid = $derived(!!name.trim() && !!slug && !slugErr && (source !== "external" || !!path.trim()) && (source !== "mirror" || /^(https?|ftp):\/\//.test(mirror.trim())) && storageOk);
 
   async function create() {
     if (!valid) return;
@@ -46,7 +52,7 @@
         description,
         game,
         mode: source === "external" ? "external" : "managed",
-        path: source === "external" ? path.trim() : undefined,
+        path: source === "external" ? path.trim() : storage.trim() || undefined,
         settings,
       });
       open = false;
@@ -88,6 +94,22 @@
       <Field label="Source repository" required hint="ArmA3Sync or ArmaXSync URL or auto-config URL. The first pull starts right away.">
         {#snippet children(id)}<input {id} class="mono" bind:value={mirror} placeholder="https://mods.example.com/arma3/main" />{/snippet}
       </Field>
+    {/if}
+    {#if source !== "external"}
+      <details class="adv" open={!!storage}>
+        <summary class="small">Storage folder</summary>
+        <div class="stack tight">
+          <StorageField
+            bind:value={storage}
+            bind:result={storageCheck}
+            bind:checking={storageChecking}
+            slug={slug || undefined}
+            label="Folder on the server"
+            placeholder="Default: the server's repositories folder"
+            hint="Optional. Store this repository's files in a folder of your choice, e.g. on a larger disk. Files already in it are kept."
+          />
+        </div>
+      </details>
     {:else}
       <Field label="Folder on the server" required hint="Content you edit over SFTP/SMB. Rebuild after changes.">
         {#snippet children(id)}<input {id} class="mono" bind:value={path} placeholder="/srv/arma/mods" />{/snippet}
@@ -100,3 +122,8 @@
     <Button variant="primary" loading={busy} disabled={!valid} onclick={create}>Create repository</Button>
   {/snippet}
 </Modal>
+
+<style>
+  .adv summary { cursor: pointer; color: var(--muted); user-select: none; }
+  .adv[open] summary { margin-bottom: 8px; }
+</style>

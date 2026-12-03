@@ -23,7 +23,7 @@ use axs_model::paths::{is_under, join_rel, sanitize_rel_path};
 
 use crate::api::{ApiError, ApiResult};
 use crate::auth::Principal;
-use crate::changes::{load, push_op};
+use crate::changes::{load_for_edit, push_op};
 use crate::publish::{staged_file, CsOp};
 use crate::state::Shared;
 
@@ -84,7 +84,7 @@ async fn put_manifest(
     Path(id): Path<i64>,
     Json(m): Json<PushManifest>,
 ) -> ApiResult<Json<PushPlan>> {
-    let (mut cs, _) = load(&state, &p, id).await?;
+    let (mut cs, _) = load_for_edit(&state, &p, id).await?;
     if cs.status != "draft" {
         return Err(ApiError::conflict(format!("changeset is {}", cs.status)));
     }
@@ -119,7 +119,7 @@ async fn put_manifest(
             existing => {
                 if let Some(src) = by_b3.get(f.blake3.as_str()) {
                     // Same content elsewhere in the repository: stage a link.
-                    let from = join_rel(&rt.root, &src.path);
+                    let from = join_rel(&rt.root(), &src.path);
                     let dst = staged_file(&state, &cs.repo, id, &rel);
                     if let Some(d) = dst.parent() {
                         std::fs::create_dir_all(d).map_err(ApiError::internal)?;
@@ -191,7 +191,7 @@ async fn get_zsync(
     let rt = state.repo(&slug).ok_or_else(ApiError::not_found)?;
     p.require_manage(rt.record().id, &slug)?;
     let rel = sanitize_rel_path(&path).ok_or_else(|| ApiError::bad("bad path"))?;
-    let z = axs_build::sidecar(&join_rel(&rt.root, &rel), ".zsync");
+    let z = axs_build::sidecar(&join_rel(&rt.root(), &rel), ".zsync");
     let data = tokio::fs::read(&z)
         .await
         .map_err(|_| ApiError::not_found())?;
@@ -210,13 +210,13 @@ async fn put_delta(
     Path((id, path)): Path<(i64, String)>,
     req: Request,
 ) -> ApiResult<Json<serde_json::Value>> {
-    let (mut cs, _) = load(&state, &p, id).await?;
+    let (mut cs, _) = load_for_edit(&state, &p, id).await?;
     if cs.status != "draft" {
         return Err(ApiError::conflict(format!("changeset is {}", cs.status)));
     }
     let rel = sanitize_rel_path(&path).ok_or_else(|| ApiError::bad("bad path"))?;
     let rt = state.repo(&cs.repo).ok_or_else(ApiError::not_found)?;
-    let base = join_rel(&rt.root, &rel);
+    let base = join_rel(&rt.root(), &rel);
     let dst = staged_file(&state, &cs.repo, id, &rel);
     if let Some(d) = dst.parent() {
         std::fs::create_dir_all(d).map_err(ApiError::internal)?;

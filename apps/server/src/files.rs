@@ -287,9 +287,9 @@ async fn serve_inner(
 
     // Open under the commit read-lock so a publish never swaps a file between
     // our existence check and open.
-    let path = axs_model::paths::join_rel(&rt.root, &rel);
     let opened = {
         let _g = rt.commit_lock.read().await;
+        let path = axs_model::paths::join_rel(&rt.root(), &rel);
         match tokio::fs::File::open(&path).await {
             Ok(f) => match f.metadata().await {
                 Ok(m) if m.is_file() => Some((f, m)),

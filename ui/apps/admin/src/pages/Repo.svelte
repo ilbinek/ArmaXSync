@@ -51,7 +51,7 @@
     const c = await confirmWithOption({
       title: `Delete ${repo.name}?`,
       message: "Players can no longer sync it. This cannot be undone.",
-      checkbox: repo.mode === "managed" ? { label: "Also delete its files from the server", checked: false } : undefined,
+      checkbox: repo.mode === "managed" ? { label: `Also delete its files from the server (${repo.path})`, checked: false } : undefined,
       confirmLabel: "Delete repository",
       danger: true,
     });
@@ -129,7 +129,7 @@
           <Section title="Details">
             <div class="kv">
               <span>Game</span><span>{repo.game}</span>
-              <span>Content</span><span>{repo.mode === "external" ? "Existing folder" : "Managed by the server"}</span>
+              <span>Content</span><span>{repo.mode === "external" ? "Existing folder" : repo.storage === "custom" ? "Managed by the server, in its own folder" : "Managed by the server"}</span>
               <span>Folder</span><span><code>{repo.path}</code></span>
               <span>Created</span><span>{date(repo.created_at)}</span>
               <span>Last publish</span><span>{date(repo.build_date)}</span>

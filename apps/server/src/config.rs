@@ -15,6 +15,9 @@ pub struct Config {
     pub public_url: String,
     /// Data folder (database, repositories, staging, uploads).
     pub data_dir: PathBuf,
+    /// Parent folder of managed repositories that have no storage folder of
+    /// their own (default `<data_dir>/repos`).
+    pub repos_dir: Option<PathBuf>,
     /// Reverse proxies whose `X-Forwarded-For` is trusted.
     pub trusted_proxies: Vec<String>,
     /// Global download bandwidth limit in bytes/s (0 = unlimited).
@@ -73,6 +76,7 @@ impl Default for Config {
             bind: "0.0.0.0:8080".parse().unwrap(),
             public_url: "http://localhost:8080".into(),
             data_dir: PathBuf::from("data"),
+            repos_dir: None,
             trusted_proxies: vec!["127.0.0.1".into(), "::1".into()],
             bandwidth_limit: 0,
             max_downloads: 0,
@@ -109,6 +113,9 @@ impl Config {
         if let Some(v) = env("ARMAXSYNC_DATA_DIR") {
             c.data_dir = v.into();
         }
+        if let Some(v) = env("ARMAXSYNC_REPOS_DIR") {
+            c.repos_dir = Some(v.into());
+        }
         if let Some(v) = env("ARMAXSYNC_BANDWIDTH_LIMIT") {
             c.bandwidth_limit = v.parse()?;
         }
@@ -130,7 +137,9 @@ impl Config {
         self.data_dir.join("armaxsync.db")
     }
     pub fn repos_dir(&self) -> PathBuf {
-        self.data_dir.join("repos")
+        self.repos_dir
+            .clone()
+            .unwrap_or_else(|| self.data_dir.join("repos"))
     }
     pub fn staging_dir(&self) -> PathBuf {
         self.data_dir.join("staging")
@@ -159,6 +168,10 @@ bind = "0.0.0.0:8080"
 # URL clients use to reach this server (put your reverse proxy's https URL here)
 public_url = "https://mods.example.com"
 data_dir = "/var/lib/armaxsync"
+# Where managed repositories are stored unless they have their own storage
+# folder (default: <data_dir>/repos). Changing it does not move existing
+# repositories: move them first, or use "Move storage" in the admin UI.
+# repos_dir = "/srv/armaxsync/repos"
 # Reverse proxies whose X-Forwarded-For is trusted: IPs or CIDR ranges. In
 # Docker add the network your proxy connects from (e.g. "172.16.0.0/12"),
 # or every player looks like the proxy.

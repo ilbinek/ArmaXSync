@@ -16,6 +16,7 @@ pub mod repos_api;
 pub mod scheduler;
 pub mod state;
 pub mod stats;
+pub mod storage;
 pub mod updates;
 pub mod web;
 

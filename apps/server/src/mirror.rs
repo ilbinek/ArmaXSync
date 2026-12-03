@@ -19,13 +19,13 @@ use crate::publish::{publish_changeset, staging_dir, CsOp};
 use crate::state::{RepoRuntime, Shared};
 
 #[derive(Debug, Clone, Copy)]
-struct Meta {
-    size: u64,
-    mtime: i128,
+pub(crate) struct Meta {
+    pub size: u64,
+    pub mtime: i128,
 }
 
 /// Content files (no metadata/sidecars) below `root`, by relative path.
-fn list_content(root: &Path) -> (BTreeMap<String, Meta>, BTreeSet<String>) {
+pub(crate) fn list_content(root: &Path) -> (BTreeMap<String, Meta>, BTreeSet<String>) {
     let mut files = BTreeMap::new();
     let mut dirs = BTreeSet::new();
     fn rec(dir: &Path, rel: &str, files: &mut BTreeMap<String, Meta>, dirs: &mut BTreeSet<String>) {
@@ -179,11 +179,11 @@ pub async fn mirror_job(
         .await?;
     let stage = staging_dir(state, &rec.slug, cs);
     let clone = stage.join("files");
-    let (live, c2) = (rt.root.clone(), clone.clone());
+    let (live, c2) = (rt.root(), clone.clone());
     let linked = tokio::task::spawn_blocking(move || hardlink_clone(&live, &c2)).await??;
     if !linked {
         // Copy fallback (slow, but keeps publishing atomic).
-        let (live, c2) = (rt.root.clone(), clone.clone());
+        let (live, c2) = (rt.root(), clone.clone());
         tokio::task::spawn_blocking(move || -> std::io::Result<()> {
             let (files, dirs) = list_content(&live);
             for d in &dirs {
@@ -271,7 +271,7 @@ pub async fn mirror_job(
     }
 
     // Diff clone vs live → changeset ops.
-    let (live, c5) = (rt.root.clone(), clone.clone());
+    let (live, c5) = (rt.root(), clone.clone());
     let ops = tokio::task::spawn_blocking(move || {
         let (lf, ld) = list_content(&live);
         let (cf, cd) = list_content(&c5);

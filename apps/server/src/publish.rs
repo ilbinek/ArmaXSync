@@ -39,8 +39,14 @@ impl CsOp {
     }
 }
 
+/// Staging folder of a changeset: next to the repository content when it is
+/// stored outside the data folder, so the commit only renames files.
 pub fn staging_dir(state: &Shared, slug: &str, cs: i64) -> PathBuf {
-    state.cfg.staging_dir().join(slug).join(cs.to_string())
+    let root = match state.repo(slug) {
+        Some(rt) => state.staging_root(&rt),
+        None => state.cfg.staging_dir().join(slug),
+    };
+    root.join(cs.to_string())
 }
 
 pub fn staged_file(state: &Shared, slug: &str, cs: i64, rel: &str) -> PathBuf {
@@ -81,8 +87,9 @@ async fn commit_metadata(
     rendered: &axs_build::RenderedMetadata,
 ) -> anyhow::Result<()> {
     let _g = rt.commit_lock.write().await;
-    axs_build::write_metadata(&rt.root, rendered)?;
-    rt.published.store(Arc::new(Published::load(&rt.root)));
+    let root = rt.root();
+    axs_build::write_metadata(&root, rendered)?;
+    rt.published.store(Arc::new(Published::load(&root)));
     Ok(())
 }
 
@@ -241,7 +248,7 @@ pub async fn publish_changeset(
     let flag = cancel_flag(ctx);
     let progress = progress_fn(ctx);
     let (root, exclude, ops2, sf) = (
-        rt.root.clone(),
+        rt.root(),
         opts.excluded_files.clone(),
         ops.clone(),
         staging_files.clone(),
@@ -275,15 +282,12 @@ pub async fn publish_changeset(
 
     // ---- commit (renames only) -------------------------------------------
     let revision = prepared.metadata.revision;
-    let trash = state
-        .cfg
-        .trash_dir()
-        .join(&rec.slug)
-        .join(format!("{revision}-{cs}"));
+    let trash = state.trash_root(rt).join(format!("{revision}-{cs}"));
     {
         let _g = rt.commit_lock.write().await;
+        let root = rt.root();
         for op in &ops {
-            let live = join_rel(&rt.root, op.path());
+            let live = join_rel(&root, op.path());
             match op {
                 CsOp::Delete { path } => {
                     let t = join_rel(&trash, path);
@@ -314,8 +318,8 @@ pub async fn publish_changeset(
                 }
             }
         }
-        axs_build::write_metadata(&rt.root, &prepared.metadata)?;
-        rt.published.store(Arc::new(Published::load(&rt.root)));
+        axs_build::write_metadata(&root, &prepared.metadata)?;
+        rt.published.store(Arc::new(Published::load(&root)));
     }
     let mut cache = cache;
     cache.flush()?;
@@ -328,7 +332,7 @@ pub async fn publish_changeset(
         .map(|f| f.path.as_str())
         .collect();
     let removed = axs_build::remove_stale_sidecars(
-        &rt.root,
+        &rt.root(),
         &live_set,
         true,
         rec.settings.compress,
@@ -369,11 +373,20 @@ fn rename_or_copy(from: &Path, to: &Path) -> std::io::Result<()> {
 pub async fn recover_journals(state: &Shared) -> anyhow::Result<()> {
     for rt in state.repo_list() {
         let rec = rt.record();
-        let dir = state.cfg.staging_dir().join(&rec.slug);
-        let Ok(rd) = std::fs::read_dir(&dir) else {
-            continue;
-        };
-        for e in rd.flatten() {
+        let root = rt.root();
+        // Both possible places: a "Move storage" may have been interrupted.
+        let mut dirs = vec![state.staging_root(&rt)];
+        let central = state.cfg.staging_dir().join(&rec.slug);
+        if dirs[0] != central {
+            dirs.push(central);
+        }
+        let mut entries = vec![];
+        for dir in &dirs {
+            if let Ok(rd) = std::fs::read_dir(dir) {
+                entries.extend(rd.flatten());
+            }
+        }
+        for e in entries {
             if !e.path().join("journal.json").exists() {
                 continue;
             }
@@ -391,14 +404,14 @@ pub async fn recover_journals(state: &Shared) -> anyhow::Result<()> {
                 if let CsOp::Put { path, .. } = op {
                     let s = join_rel(&files, path);
                     if s.exists() {
-                        let l = join_rel(&rt.root, path);
+                        let l = join_rel(&root, path);
                         if let Some(d) = l.parent() {
                             std::fs::create_dir_all(d)?;
                         }
                         rename_or_copy(&s, &l)?;
                     }
                 } else if let CsOp::Delete { path } = op {
-                    let l = join_rel(&rt.root, path);
+                    let l = join_rel(&root, path);
                     let _ = if l.is_dir() {
                         std::fs::remove_dir_all(&l)
                     } else {
@@ -436,16 +449,23 @@ pub async fn gc_job(state: &Shared, ctx: &JobCtx) -> anyhow::Result<serde_json::
             })
             .unwrap_or(false)
     };
-    if let Ok(rd) = std::fs::read_dir(state.cfg.trash_dir()) {
-        for repo in rd.flatten() {
-            for e in std::fs::read_dir(repo.path())
-                .into_iter()
-                .flatten()
-                .flatten()
-            {
-                if old(&e.path(), 3_600_000) && std::fs::remove_dir_all(e.path()).is_ok() {
-                    removed += 1;
-                }
+    // Trash folders: per repository in the data folder, plus the work
+    // folders of repositories stored elsewhere.
+    let mut trash_roots: Vec<PathBuf> = std::fs::read_dir(state.cfg.trash_dir())
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.path())
+        .collect();
+    for rt in state.repo_list() {
+        if state.colocated_work(&rt.root()).is_some() {
+            trash_roots.push(state.trash_root(&rt));
+        }
+    }
+    for dir in trash_roots {
+        for e in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+            if old(&e.path(), 3_600_000) && std::fs::remove_dir_all(e.path()).is_ok() {
+                removed += 1;
             }
         }
     }
