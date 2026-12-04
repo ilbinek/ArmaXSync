@@ -6,6 +6,14 @@ Run `task release:bump -- X.Y.Z` to turn "Unreleased" into a version.
 
 ## [Unreleased]
 
+## [0.3.2] - 2026-12-04
+
+### Added
+- Server admin: **Check now** next to the server version on the Dashboard checks for a new release right away. Before, the server only checked every few hours, and the only manual check was in the command palette.
+
+### Fixed
+- Server admin: opening **What's new** on the update banner no longer breaks the page layout (the dialog was drawn inside the page and pushed the Dashboard down).
+
 ## [0.3.1] - 2026-12-04
 
 ### Added

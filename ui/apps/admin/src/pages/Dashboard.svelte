@@ -1,9 +1,9 @@
 <script lang="ts">
   import { onMount } from "svelte";
-  import { Stat, Section, Button, Badge, EmptyState, Skeleton, Sparkline, Topo, bytes, ago, navigate } from "@axs/kit";
+  import { Stat, Section, Button, Badge, EmptyState, Skeleton, Sparkline, Topo, bytes, ago, navigate, toast, toastError } from "@axs/kit";
   import { Plus, Database, HardDriveDownload, Users, Download, ServerCog, CircleAlert, Lock, Globe, Package, Radio, ArrowUpCircle, ChartColumn } from "@lucide/svelte";
-  import { get, jobLabel, type RepoSummary, type Job } from "../api";
-  import { session, isAdmin, openJob } from "../session.svelte";
+  import { get, post, jobLabel, type RepoSummary, type Job } from "../api";
+  import { session, isAdmin, openJob, loadSystem } from "../session.svelte";
   import CreateRepo from "../components/CreateRepo.svelte";
   import { change } from "../components/stats/load.svelte";
 
@@ -15,6 +15,21 @@
   let addons = $state<any[]>([]);
   let live = $state<any>(null);
   let createOpen = $state(false);
+  let checkingUpdate = $state(false);
+
+  async function checkUpdate() {
+    checkingUpdate = true;
+    try {
+      await post("/system/update/check");
+      await loadSystem();
+      const u = session.system?.update;
+      toast(u?.available ? `ArmaXSync ${u.latest?.version} is available` : "The server is up to date");
+    } catch (e) {
+      toastError(e, "Update check failed");
+    } finally {
+      checkingUpdate = false;
+    }
+  }
 
   async function load() {
     const now = Date.now();
@@ -161,7 +176,7 @@
           </ul>
         </Section>
         {#if upd && !upd.available && isAdmin()}
-          <p class="xs subtle row tight nowrap" title={upd.error ?? undefined}><ArrowUpCircle size={13} />ArmaXSync {upd.current} · {upd.error ? (/404/.test(upd.error) ? "no release published yet" : "update check failed") : upd.checked_at ? `up to date, checked ${ago(upd.checked_at)}` : "not checked yet"}</p>
+          <p class="xs subtle row tight nowrap" title={upd.error ?? undefined}><ArrowUpCircle size={13} />ArmaXSync {upd.current} · {upd.error ? (/404/.test(upd.error) ? "no release published yet" : "update check failed") : upd.checked_at ? `up to date, checked ${ago(upd.checked_at)}` : "not checked yet"}<button class="chk" onclick={checkUpdate} disabled={checkingUpdate}>{checkingUpdate ? "Checking…" : "Check now"}</button></p>
         {/if}
       </div>
     </div>
@@ -171,6 +186,8 @@
 <CreateRepo bind:open={createOpen} />
 
 <style>
+  .chk { background: none; border: 0; padding: 0 0 0 6px; font: inherit; color: var(--accent-text); cursor: pointer; text-decoration: underline; text-underline-offset: 2px; }
+  .chk:disabled { color: var(--fg-3); cursor: default; }
   .hero { position: relative; display: flex; align-items: center; gap: 20px; flex-wrap: wrap; padding: 22px 22px; background-color: var(--surface-1); overflow: hidden; }
   .hero > :global(:not(.topo)) { position: relative; z-index: 1; }
   .hero h1 { font-size: 30px; margin: 2px 0 4px; }

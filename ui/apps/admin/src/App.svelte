@@ -264,7 +264,9 @@
   .user:hover { background: var(--surface-2); }
   .av { width: 30px; height: 30px; border-radius: 50%; background: var(--surface-3); display: grid; place-items: center; color: var(--fg-2); flex-shrink: 0; }
   main { padding: 26px 30px 48px; min-width: 0; display: flex; flex-direction: column; gap: 18px; position: relative; }
-  main > :global(:not(.topo)) { position: relative; z-index: 1; }
+  /* Lift page content above the background. Modals rendered straight into
+     <main> (the update banner's "What's new") must keep position: fixed. */
+  main > :global(:not(.topo, .backdrop, .modal)) { position: relative; z-index: 1; }
   .route { display: flex; flex-direction: column; gap: 18px; animation: route-in 220ms var(--ease); }
   @keyframes route-in { from { opacity: 0; transform: translateY(6px); } }
   .search {
