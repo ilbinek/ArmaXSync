@@ -24,6 +24,11 @@ pub struct PlanOptions {
     pub keep_extras: Vec<String>,
     /// Compare names case-insensitively (Windows).
     pub case_insensitive: bool,
+    /// Make the destination hold exactly the selected content: everything
+    /// outside the selection (unselected or skipped folders, root extras) is
+    /// deleted, and `keep_extras` / hidden paths only protect selected
+    /// content. Used by server mirrors.
+    pub prune_unselected: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -301,20 +306,26 @@ pub fn plan(m: &Manifest, local: &LocalSnapshot, opts: &PlanOptions) -> SyncPlan
         .collect();
     let mut keep: Vec<&str> = m.hidden_paths.iter().map(String::as_str).collect();
     keep.extend(opts.keep_extras.iter().map(String::as_str));
-    // Skipped content is left alone wherever it sits.
-    keep.extend(opts.skip.iter().map(String::as_str));
+    let prune = opts.prune_unselected;
+    if !prune {
+        // Skipped content is left alone wherever it sits.
+        keep.extend(opts.skip.iter().map(String::as_str));
+    }
     // Only folders inside the selection are cleaned: an ancestor added because
     // it holds a selected entry (`group` for `group/@ace`) may contain
-    // unselected siblings.
+    // unselected siblings. Pruning cleans everything.
     let mut scan_dirs: Vec<&str> = dirs
         .iter()
         .map(String::as_str)
-        .filter(|d| in_selection(d, opts))
+        .filter(|d| prune || in_selection(d, opts))
         .collect();
-    if opts.exact_match && opts.selection.is_none() {
+    if prune || (opts.exact_match && opts.selection.is_none()) {
         scan_dirs.insert(0, "");
     }
-    let deletable_dir = |d: &str| !keep.iter().any(|k| is_under(d, k, ci));
+    let deletable_dir = |d: &str| {
+        !keep.iter().any(|k| is_under(d, k, ci))
+            || (prune && !(in_selection(d, opts) && !skipped(d, opts)))
+    };
     let mut children: HashMap<&str, Vec<(&String, &LocalEntry)>> = HashMap::new();
     for (k, e) in &local.entries {
         children.entry(parent(k)).or_default().push((k, e));
@@ -689,6 +700,89 @@ mod tests {
         };
         let p = plan(&m, &l, &opts);
         assert_eq!(deletes(&p), ["group/other"]);
+    }
+
+    fn local(entries: &[(&str, bool)]) -> LocalSnapshot {
+        let mut l = LocalSnapshot::default();
+        for (p, dir) in entries {
+            l.entries.insert((*p).into(), le(*dir, 1, None));
+        }
+        l
+    }
+
+    #[test]
+    fn prune_include_list() {
+        // Local @b (unselected), a stale folder inside @a and a root extra.
+        let l = local(&[
+            ("@a", true),
+            ("@a/addons", true),
+            ("@a/old", true),
+            ("@b", true),
+            ("@b/addons", true),
+            ("stale", true),
+            ("rootextra.txt", false),
+        ]);
+        let opts = PlanOptions {
+            selection: Some(vec!["@a".into()]),
+            prune_unselected: true,
+            ..Default::default()
+        };
+        let p = plan(&manifest(), &l, &opts);
+        assert_eq!(fetches(&p), ["@a/addons/a.pbo"]);
+        let mut d = deletes(&p);
+        d.sort();
+        assert_eq!(d, ["@a/old", "@b", "rootextra.txt", "stale"]);
+    }
+
+    #[test]
+    fn prune_skip_list_and_hidden() {
+        // userconfig is hidden upstream: kept when selected, removed when not.
+        let l = local(&[
+            ("@b", true),
+            ("@b/addons", true),
+            ("userconfig", true),
+            ("userconfig/mine.hpp", false),
+        ]);
+        let opts = PlanOptions {
+            skip: vec!["@b".into()],
+            prune_unselected: true,
+            ..Default::default()
+        };
+        let p = plan(&manifest(), &l, &opts);
+        assert_eq!(deletes(&p), ["@b"]);
+        let opts = PlanOptions {
+            skip: vec!["@b".into(), "userconfig".into()],
+            prune_unselected: true,
+            ..Default::default()
+        };
+        let p = plan(&manifest(), &l, &opts);
+        let mut d = deletes(&p);
+        d.sort();
+        assert_eq!(d, ["@b", "userconfig"]);
+    }
+
+    #[test]
+    fn prune_nested_selection_removes_siblings() {
+        let mut m = manifest();
+        m.dirs = vec!["group".into(), "group/@ace".into(), "group/@cba".into()];
+        m.files = vec![
+            fe("group/@ace/ace.pbo", 1, "a"),
+            fe("group/@cba/cba.pbo", 1, "c"),
+        ];
+        m.addons = vec!["group/@ace".into(), "group/@cba".into()];
+        m.hidden_paths = vec![];
+        let l = local(&[
+            ("group", true),
+            ("group/@cba", true),
+            ("group/@cba/cba.pbo", false),
+        ]);
+        let opts = PlanOptions {
+            selection: Some(vec!["group/@ace".into()]),
+            prune_unselected: true,
+            ..Default::default()
+        };
+        let p = plan(&m, &l, &opts);
+        assert_eq!(deletes(&p), ["group/@cba"]);
     }
 
     #[test]

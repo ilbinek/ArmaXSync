@@ -36,7 +36,7 @@ Ways to get content into a repository:
 - **Web UI**: drag and drop files, folders or zip archives. Changes are staged and published atomically.
 - **Desktop or CLI push**: delta upload with an API token:
   `armaxsync push --server https://host --server-repo main --token axs_… --path D:\mods --delete`
-- **Mirror**: pull another ArmA3Sync or ArmaXSync repository, on demand or on a cron schedule.
+- **Mirror**: pull another ArmA3Sync or ArmaXSync repository, on demand or on a cron schedule. **Choose folders…** (when creating the mirror, or under *Automation*) reads the source repository and lets you tick the folders to copy. Unticked folders are not mirrored and are removed from the mirror on its next pull. *Mirror new addons automatically* decides whether addons added to the source later are copied too.
 - **External folder**: point a repository at an existing folder (edited over SFTP or SMB) and rebuild.
 
 Where the files are stored:

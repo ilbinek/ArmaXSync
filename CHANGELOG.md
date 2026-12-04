@@ -6,6 +6,18 @@ Run `task release:bump -- X.Y.Z` to turn "Unreleased" into a version.
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-04
+
+### Added
+- Server: pick the folders a mirror copies from a tree of the source repository, instead of typing folder names. **Choose folders…** is on the repository's *Automation* tab and in the *New repository* dialog, so the first pull already uses the selection.
+  - **Mirror new addons automatically**: when on, addons added to the source later are mirrored too. When off, only the ticked folders are, and new addons are marked *new* until you tick them.
+  - Subfolders can be unticked too, for example an addon's optional files.
+  - Saving shows which published folders the next pull will remove.
+- Server: mirrors of password-protected repositories can be created with their login and password in the *New repository* dialog.
+
+### Changed
+- Server: a mirror now publishes exactly the selected content. Folders you untick, and folders deleted from the source, are removed on the next pull. Before, they stayed published as stale copies. A mirror limited with the old "Only these folders" list drops such leftovers the next time it pulls.
+
 ## [0.3.2] - 2026-12-04
 
 ### Added

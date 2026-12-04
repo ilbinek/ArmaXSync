@@ -1,8 +1,10 @@
 <script lang="ts">
-  import { Modal, Button, Field, SegmentedControl, Alert, toast, navigate, errorText } from "@axs/kit";
-  import { post, type StorageCheck } from "../api";
+  import { Modal, Button, Field, SegmentedControl, Alert, PasswordInput, toast, navigate, errorText, bytes, buildTree, selectedBytes, fromInclude } from "@axs/kit";
+  import { FolderTree } from "@lucide/svelte";
+  import { post, mirrorsNew, type StorageCheck, type MirrorSelection, type MirrorBrowse } from "../api";
   import { openJob } from "../session.svelte";
   import StorageField from "./StorageField.svelte";
+  import MirrorFolders from "./MirrorFolders.svelte";
 
   let { open = $bindable(false) }: { open?: boolean } = $props();
 
@@ -14,6 +16,23 @@
   let source = $state<"upload" | "mirror" | "external">("upload");
   let path = $state("");
   let mirror = $state("");
+  let mirrorLogin = $state("");
+  let mirrorPassword = $state("");
+  const everything: MirrorSelection = { include: [], skip: [], include_new: true };
+  let selection = $state<MirrorSelection>({ ...everything });
+  let upstream = $state<MirrorBrowse | null>(null);
+  let pickerOpen = $state(false);
+  const mirrorUrlOk = $derived(/^(https?|ftp):\/\//.test(mirror.trim()));
+  const selectionText = $derived.by(() => {
+    if (mirrorsNew(selection) && !selection.skip.length) return "Everything";
+    let t = mirrorsNew(selection) ? `Everything except ${selection.skip.length} folder${selection.skip.length === 1 ? "" : "s"}` : `Only ${selection.include.length} folder${selection.include.length === 1 ? "" : "s"}`;
+    if (upstream) {
+      const tree = buildTree(upstream.tree, upstream.size);
+      const skip = mirrorsNew(selection) ? selection.skip : fromInclude(tree, selection.include, selection.skip);
+      t += ` · ${bytes(selectedBytes(tree, skip))} of ${bytes(upstream.size)}`;
+    }
+    return t;
+  });
   // Optional own storage folder for managed (upload / mirror) repositories.
   let storage = $state("");
   let storageCheck = $state<StorageCheck | null>(null);
@@ -23,7 +42,9 @@
 
   $effect(() => {
     if (open) {
-      name = slug = description = path = mirror = storage = error = "";
+      name = slug = description = path = mirror = mirrorLogin = mirrorPassword = storage = error = "";
+      selection = { ...everything };
+      upstream = null;
       slugTouched = false;
       game = "arma3";
       source = "upload";
@@ -35,7 +56,7 @@
   });
   const slugErr = $derived(slug && !/^[a-z0-9][a-z0-9-]*$/.test(slug) ? "Lowercase letters, digits and dashes" : null);
   const storageOk = $derived(source === "external" || !storage.trim() || (!storageChecking && !!storageCheck?.ok));
-  const valid = $derived(!!name.trim() && !!slug && !slugErr && (source !== "external" || !!path.trim()) && (source !== "mirror" || /^(https?|ftp):\/\//.test(mirror.trim())) && storageOk);
+  const valid = $derived(!!name.trim() && !!slug && !slugErr && (source !== "external" || !!path.trim()) && (source !== "mirror" || mirrorUrlOk) && storageOk);
 
   async function create() {
     if (!valid) return;
@@ -44,7 +65,7 @@
     try {
       const settings =
         source === "mirror"
-          ? { visibility: "public", compress: false, compressed_only: false, connections: 3, partial_transfer: true, embed_credentials: true, listed: true, mirror: { url: mirror.trim(), import_events: true, import_hidden: true } }
+          ? { visibility: "public", compress: false, compressed_only: false, connections: 3, partial_transfer: true, embed_credentials: true, listed: true, mirror: { url: mirror.trim(), login: mirrorLogin.trim() || null, import_events: true, import_hidden: true, ...$state.snapshot(selection) } }
           : undefined;
       const r = await post<{ slug: string; job: number | null }>("/repos", {
         slug,
@@ -54,6 +75,7 @@
         mode: source === "external" ? "external" : "managed",
         path: source === "external" ? path.trim() : storage.trim() || undefined,
         settings,
+        mirror_password: source === "mirror" && mirrorPassword ? mirrorPassword : undefined,
       });
       open = false;
       toast(`Repository ${name.trim()} created`);
@@ -94,6 +116,18 @@
       <Field label="Source repository" required hint="ArmA3Sync or ArmaXSync URL or auto-config URL. The first pull starts right away.">
         {#snippet children(id)}<input {id} class="mono" bind:value={mirror} placeholder="https://mods.example.com/arma3/main" />{/snippet}
       </Field>
+      <div class="form-grid">
+        <Field label="Login">{#snippet children(id)}<input {id} bind:value={mirrorLogin} placeholder="anonymous" autocomplete="off" />{/snippet}</Field>
+        <Field label="Password">{#snippet children(id)}<PasswordInput {id} bind:value={mirrorPassword} />{/snippet}</Field>
+      </div>
+      <Field label="Folders to mirror" hint="Optional. Pick folders from the source repository before the first pull.">
+        {#snippet children()}
+          <div class="row sel">
+            <span class="small grow">{selectionText}</span>
+            <Button size="sm" icon={FolderTree} disabled={!mirrorUrlOk} onclick={() => (pickerOpen = true)}>Choose folders…</Button>
+          </div>
+        {/snippet}
+      </Field>
     {/if}
     {#if source !== "external"}
       <details class="adv" open={!!storage}>
@@ -123,7 +157,22 @@
   {/snippet}
 </Modal>
 
+<!-- Outside the dialog above: a modal inside another would be positioned
+     relative to it. -->
+<MirrorFolders
+  bind:open={pickerOpen}
+  url={mirror}
+  login={mirrorLogin}
+  password={mirrorPassword}
+  value={selection}
+  onapply={(sel, data) => {
+    selection = sel;
+    upstream = data;
+  }}
+/>
+
 <style>
+  .sel { gap: 10px; padding: 8px 10px; border: 1px solid var(--line); border-radius: var(--r-sm); background: var(--surface-2); }
   .adv summary { cursor: pointer; color: var(--muted); user-select: none; }
   .adv[open] summary { margin-bottom: 8px; }
 </style>

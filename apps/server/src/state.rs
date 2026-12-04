@@ -50,8 +50,24 @@ pub struct MirrorSettings {
     pub import_events: bool,
     pub import_hidden: bool,
     pub import_servers: bool,
-    /// Only these top-level folders (empty = everything).
+    /// Folders mirrored when new upstream content is not mirrored
+    /// automatically (see [`MirrorSettings::mirrors_new`]).
     pub include: Vec<String>,
+    /// Folders not mirrored (below `include` when only those are mirrored).
+    pub skip: Vec<String>,
+    /// Mirror addons and folders that appear upstream later. Unset in older
+    /// settings: then an empty `include` list means "everything".
+    pub include_new: Option<bool>,
+    /// Upstream content units seen at the last pull (for "new" markers).
+    pub known: Vec<String>,
+}
+
+impl MirrorSettings {
+    /// Whether everything upstream except `skip` is mirrored (otherwise only
+    /// `include`).
+    pub fn mirrors_new(&self) -> bool {
+        self.include_new.unwrap_or(self.include.is_empty())
+    }
 }
 
 impl Default for MirrorSettings {
@@ -64,6 +80,9 @@ impl Default for MirrorSettings {
             import_hidden: true,
             import_servers: false,
             include: vec![],
+            skip: vec![],
+            include_new: None,
+            known: vec![],
         }
     }
 }

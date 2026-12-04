@@ -24,7 +24,39 @@ export type RepoSummary = {
 
 export type ServerDef = { name: string; host: string; port: number; password?: string | null; modset?: string | null };
 export type EventDef = { name: string; description?: string | null; addons: { name: string; optional: boolean }[]; userconfig: { name: string; optional: boolean }[] };
-export type MirrorSettings = { url: string; login: string | null; password_sealed: string | null; import_events: boolean; import_hidden: boolean; import_servers: boolean; include: string[] };
+export type MirrorSettings = {
+  url: string;
+  login: string | null;
+  password_sealed: string | null;
+  import_events: boolean;
+  import_hidden: boolean;
+  import_servers: boolean;
+  /** Folders mirrored when new upstream content is not (`include_new` false). */
+  include: string[];
+  /** Folders not mirrored. */
+  skip: string[];
+  /** Mirror new upstream addons automatically; null in older settings (= `include` is empty). */
+  include_new: boolean | null;
+  /** Upstream content units seen at the last pull. */
+  known: string[];
+};
+
+/** `POST /mirror/browse`: the upstream repository's folders. */
+export type MirrorBrowse = {
+  name: string;
+  revision: number;
+  source: string;
+  size: number;
+  files: number;
+  tree: { path: string; bytes: number; files: number; addon: boolean; local: boolean }[];
+  units: string[];
+  new: string[];
+};
+
+/** The part of the mirror settings the folder picker edits. */
+export type MirrorSelection = Pick<MirrorSettings, "include" | "skip" | "include_new">;
+
+export const mirrorsNew = (m: MirrorSelection) => m.include_new ?? m.include.length === 0;
 export type RepoSettings = {
   visibility: "public" | "private";
   compress: boolean;

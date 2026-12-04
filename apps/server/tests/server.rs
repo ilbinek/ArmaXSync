@@ -632,6 +632,7 @@ async fn cancel_queued_job() {
             mode: Default::default(),
             path: None,
             settings: None,
+            mirror_password: None,
         },
     )
     .await
@@ -657,4 +658,154 @@ async fn cancel_queued_job() {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     assert_eq!(status, "cancelled");
+}
+
+/// Mirrors publish exactly the folders picked from the upstream manifest.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mirror_folder_selection() {
+    let srv = Srv::start().await;
+    let r = srv
+        .json(
+            reqwest::Method::POST,
+            "/repos",
+            json!({"slug":"up","name":"Up"}),
+        )
+        .await;
+    srv.wait_job(r["job"].as_i64().unwrap()).await;
+    srv.publish(
+        "up",
+        &[
+            ("@a/addons/a.pbo", pseudo(4000, 1)),
+            ("@b/addons/b.pbo", pseudo(2000, 2)),
+            ("userconfig/x/cfg.hpp", b"x".to_vec()),
+        ],
+        &[],
+    )
+    .await;
+    let url = format!("{}/r/up", srv.base);
+
+    // Browse the upstream before any mirror exists.
+    let b = srv
+        .json(reqwest::Method::POST, "/mirror/browse", json!({"url": url}))
+        .await;
+    let tree = b["tree"].as_array().unwrap();
+    let dir = |p: &str| tree.iter().find(|d| d["path"] == p).cloned();
+    assert_eq!(dir("@a").unwrap()["bytes"], 4000);
+    assert_eq!(dir("@a").unwrap()["addon"], true);
+    assert_eq!(dir("userconfig").unwrap()["addon"], false);
+    assert!(dir("userconfig/x").is_some());
+    let bad = srv
+        .req(reqwest::Method::POST, "/mirror/browse")
+        .json(&json!({"url": format!("{}/r/nope", srv.base)}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad.status(), 400);
+
+    let files = |slug: &'static str| {
+        let t = srv.transport(slug, None);
+        async move {
+            let mut v: Vec<String> = axs_sync::fetch_snapshot(&t, true)
+                .await
+                .unwrap()
+                .manifest
+                .files
+                .into_iter()
+                .map(|f| f.path)
+                .collect();
+            v.sort();
+            v
+        }
+    };
+    let pull = || async {
+        let r = srv
+            .json(reqwest::Method::POST, "/repos/m/mirror", json!({}))
+            .await;
+        srv.wait_job(r["job"].as_i64().unwrap()).await
+    };
+    let set_mirror = |m: Value| {
+        srv.json(
+            reqwest::Method::PATCH,
+            "/repos/m",
+            json!({"settings": {"mirror": m}}),
+        )
+    };
+
+    // Only the ticked folders.
+    let r = srv
+        .json(
+            reqwest::Method::POST,
+            "/repos",
+            json!({"slug":"m","name":"M","settings": {"mirror": {"url": url, "include_new": false, "include": ["@a", "../x"]}}}),
+        )
+        .await;
+    srv.wait_job(r["job"].as_i64().unwrap()).await;
+    pull().await;
+    assert_eq!(files("m").await, ["@a/addons/a.pbo"]);
+
+    // Everything except @a: @a is removed, the rest arrives.
+    set_mirror(json!({"url": url, "include_new": true, "skip": ["@a"]})).await;
+    pull().await;
+    assert_eq!(
+        files("m").await,
+        ["@b/addons/b.pbo", "userconfig/x/cfg.hpp"]
+    );
+
+    // A new upstream addon is reported as new and mirrored automatically.
+    srv.publish("up", &[("@c/addons/c.pbo", pseudo(100, 3))], &[])
+        .await;
+    let b = srv
+        .json(
+            reqwest::Method::POST,
+            "/mirror/browse",
+            json!({"repo": "m"}),
+        )
+        .await;
+    assert_eq!(b["new"], json!(["@c"]));
+    assert!(b["tree"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|d| d["path"] == "@b" && d["local"] == true));
+    pull().await;
+    assert!(files("m").await.contains(&"@c/addons/c.pbo".to_owned()));
+    let b = srv
+        .json(
+            reqwest::Method::POST,
+            "/mirror/browse",
+            json!({"repo": "m"}),
+        )
+        .await;
+    assert_eq!(b["new"], json!([]));
+
+    // Older settings: a non-empty include list without include_new keeps
+    // meaning "only these folders".
+    set_mirror(json!({"url": url, "include": ["@b"]})).await;
+    pull().await;
+    assert_eq!(files("m").await, ["@b/addons/b.pbo"]);
+
+    // Nothing ticked is refused rather than emptying the mirror.
+    set_mirror(json!({"url": url, "include_new": false, "include": []})).await;
+    let r = srv
+        .json(reqwest::Method::POST, "/repos/m/mirror", json!({}))
+        .await;
+    let id = r["job"].as_i64().unwrap();
+    let mut failed = false;
+    for _ in 0..200 {
+        let j: Value = srv
+            .req(reqwest::Method::GET, &format!("/jobs/{id}"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if j["status"] == "failed" {
+            failed = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(failed);
+    assert_eq!(files("m").await, ["@b/addons/b.pbo"]);
 }

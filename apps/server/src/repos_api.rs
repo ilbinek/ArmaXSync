@@ -37,6 +37,7 @@ pub fn routes() -> Router<Shared> {
         .route("/repos/{slug}/mirror", post(mirror))
         .route("/repos/{slug}/relocate", post(relocate))
         .route("/storage/check", post(check_storage))
+        .route("/mirror/browse", post(browse_mirror))
 }
 
 pub fn valid_slug(s: &str) -> bool {
@@ -130,6 +131,29 @@ pub struct NewRepo {
     pub path: Option<String>,
     #[serde(default)]
     pub settings: Option<RepoSettings>,
+    /// Mirror password (plain text; stored encrypted).
+    #[serde(default)]
+    pub mirror_password: Option<String>,
+}
+
+/// Normalize mirror settings coming from a client.
+fn clean_mirror(settings: &mut RepoSettings, old: Option<&MirrorSettings>) {
+    let clean = |v: &[String]| -> Vec<String> {
+        v.iter()
+            .filter_map(|p| axs_model::paths::sanitize_rel_path(p))
+            .collect()
+    };
+    if let Some(m) = settings.mirror.as_mut() {
+        m.url = m.url.trim().to_owned();
+        m.include = clean(&m.include);
+        m.skip = clean(&m.skip);
+        // Server-side state, never taken from the client.
+        m.password_sealed = old.and_then(|o| o.password_sealed.clone());
+        m.known = old.map(|o| o.known.clone()).unwrap_or_default();
+        if m.url.is_empty() {
+            settings.mirror = None;
+        }
+    }
 }
 
 pub async fn create_repo(
@@ -182,7 +206,14 @@ pub async fn create_repo(
             }
         }
     };
-    let settings = n.settings.unwrap_or_default();
+    let mut settings = n.settings.unwrap_or_default();
+    clean_mirror(&mut settings, None);
+    if let (Some(m), Some(pw)) = (
+        settings.mirror.as_mut(),
+        n.mirror_password.filter(|p| !p.is_empty()),
+    ) {
+        m.password_sealed = Some(state.secrets.seal(&pw));
+    }
     let js = serde_json::to_string(&settings).map_err(ApiError::internal)?;
     let (s2, name, desc, game, mode, path) = (
         slug.clone(),
@@ -316,16 +347,8 @@ async fn update(
         }
         let mut s: RepoSettings = serde_json::from_value(merged)
             .map_err(|e| ApiError::bad(format!("invalid settings: {e}")))?;
-        // Keep the sealed mirror password unless replaced.
-        if let (Some(new_m), Some(old_m)) = (s.mirror.as_mut(), old.settings.mirror.as_ref()) {
-            new_m.password_sealed = old_m.password_sealed.clone();
-        }
-        if let Some(m) = s.mirror.as_mut() {
-            m.url = m.url.trim().to_owned();
-            if m.url.is_empty() {
-                s.mirror = None;
-            }
-        }
+        // Keeps the sealed mirror password unless replaced below.
+        clean_mirror(&mut s, old.settings.mirror.as_ref());
         s.connections = s.connections.clamp(1, 10);
         s.hidden = s
             .hidden
@@ -979,6 +1002,98 @@ struct CheckStorageReq {
 }
 
 /// Validate a storage folder and describe what it holds.
+#[derive(Deserialize)]
+struct BrowseReq {
+    /// Repository whose saved mirror settings fill in what is missing.
+    repo: Option<String>,
+    url: Option<String>,
+    login: Option<String>,
+    password: Option<String>,
+}
+
+#[derive(Serialize)]
+struct BrowseDir {
+    path: String,
+    bytes: u64,
+    files: usize,
+    addon: bool,
+    /// The folder exists in the repository's published content.
+    local: bool,
+}
+
+/// Read an upstream repository's manifest so the admin UI can pick folders
+/// to mirror.
+async fn browse_mirror(
+    State(state): State<Shared>,
+    p: Principal,
+    Json(req): Json<BrowseReq>,
+) -> ApiResult<Json<serde_json::Value>> {
+    let rt = match req.repo.as_deref().filter(|s| !s.is_empty()) {
+        Some(slug) => Some(manage(&state, &p, slug)?),
+        None => {
+            p.require_admin()?;
+            None
+        }
+    };
+    let saved = rt
+        .as_ref()
+        .and_then(|rt| rt.record().settings.mirror.clone());
+    let nonempty = |s: Option<String>| s.map(|v| v.trim().to_owned()).filter(|v| !v.is_empty());
+    let url = nonempty(req.url)
+        .or_else(|| saved.as_ref().map(|m| m.url.clone()))
+        .filter(|u| !u.is_empty())
+        .ok_or_else(|| ApiError::bad("enter the source URL first"))?;
+    let login = nonempty(req.login).or_else(|| saved.as_ref().and_then(|m| m.login.clone()));
+    let password = req.password.filter(|p| !p.is_empty()).or_else(|| {
+        saved
+            .as_ref()
+            .and_then(|m| m.password_sealed.as_deref())
+            .and_then(|s| state.secrets.open(s))
+    });
+    let (snap, _) = tokio::time::timeout(
+        std::time::Duration::from_secs(60),
+        crate::mirror::upstream_snapshot(&url, login, password),
+    )
+    .await
+    .map_err(|_| ApiError::bad(format!("{url}: no answer within 60 s")))?
+    .map_err(|e| ApiError::bad(format!("{e:#}")))?;
+    let m = snap.manifest;
+    let root = rt.as_ref().map(|rt| rt.root());
+    let (tree, units, m) = tokio::task::spawn_blocking(move || {
+        let tree: Vec<BrowseDir> = m
+            .dir_sizes()
+            .into_iter()
+            .map(|(path, (bytes, files))| BrowseDir {
+                addon: m.addons.iter().any(|a| a == &path),
+                local: root
+                    .as_ref()
+                    .map(|r| axs_model::paths::join_rel(r, &path).is_dir())
+                    .unwrap_or(false),
+                path,
+                bytes,
+                files,
+            })
+            .collect();
+        (tree, m.content_units(), m)
+    })
+    .await
+    .map_err(ApiError::internal)?;
+    let new: Vec<&String> = match &saved {
+        Some(s) if !s.known.is_empty() => units.iter().filter(|u| !s.known.contains(u)).collect(),
+        _ => vec![],
+    };
+    Ok(Json(serde_json::json!({
+        "name": m.name,
+        "revision": m.revision,
+        "source": format!("{:?}", snap.source),
+        "size": m.total_size(),
+        "files": m.files.len(),
+        "tree": tree,
+        "units": units,
+        "new": new,
+    })))
+}
+
 async fn check_storage(
     State(state): State<Shared>,
     p: Principal,

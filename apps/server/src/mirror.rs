@@ -125,24 +125,15 @@ impl axs_build::HashCache for CloneCache {
     }
 }
 
-pub async fn mirror_job(
-    state: &Shared,
-    rt: &Arc<RepoRuntime>,
-    ctx: &JobCtx,
-) -> anyhow::Result<serde_json::Value> {
-    let rec = rt.record();
-    let m = rec
-        .settings
-        .mirror
-        .clone()
-        .ok_or_else(|| anyhow::anyhow!("no mirror source configured"))?;
-    let password = m
-        .password_sealed
-        .as_deref()
-        .and_then(|s| state.secrets.open(s));
-    let mut url = m.url.trim().to_owned();
-    let mut login = m.login.clone();
-    let mut password = password;
+/// Fetch the upstream repository of a mirror. `url` may be a base URL or a
+/// legacy autoconfig URL, whose credentials are used when `login` is unset.
+pub async fn upstream_snapshot(
+    url: &str,
+    mut login: Option<String>,
+    mut password: Option<String>,
+) -> anyhow::Result<(axs_sync::RemoteSnapshot, Transport)> {
+    let mut url = url.trim().to_owned();
+    login = login.filter(|l| !l.is_empty());
     if url.to_lowercase().ends_with("/autoconfig") {
         let (ac, _) = axs_sync::fetch_autoconfig(&url).await?;
         let p = ac
@@ -154,10 +145,32 @@ pub async fn mirror_job(
             password = p.password;
         }
     }
-    ctx.log(format!("mirroring {url}"));
     let ep = Endpoint::parse(&url, login.as_deref(), password.as_deref())?;
     let t = Transport::new(ep)?;
     let snap = axs_sync::fetch_snapshot(&t, true).await?;
+    Ok((snap, t))
+}
+
+pub async fn mirror_job(
+    state: &Shared,
+    rt: &Arc<RepoRuntime>,
+    ctx: &JobCtx,
+) -> anyhow::Result<serde_json::Value> {
+    let rec = rt.record();
+    let m = rec
+        .settings
+        .mirror
+        .clone()
+        .ok_or_else(|| anyhow::anyhow!("no mirror source configured"))?;
+    if !m.mirrors_new() && m.include.is_empty() {
+        anyhow::bail!("no folders are selected for mirroring");
+    }
+    let password = m
+        .password_sealed
+        .as_deref()
+        .and_then(|s| state.secrets.open(s));
+    ctx.log(format!("mirroring {}", m.url.trim()));
+    let (snap, t) = upstream_snapshot(&m.url, m.login.clone(), password).await?;
     ctx.log(format!(
         "remote revision {} ({:?}, {} files)",
         snap.manifest.revision,
@@ -198,13 +211,20 @@ pub async fn mirror_job(
     }
 
     // Sync remote → clone.
-    let selection = (!m.include.is_empty()).then(|| m.include.clone());
+    // The clone ends up holding exactly the selected upstream content.
+    let (selection, skip) = if m.mirrors_new() {
+        (None, m.skip.clone())
+    } else {
+        // `skip` narrows the included folders (e.g. an addon's optionals).
+        (Some(m.include.clone()), m.skip.clone())
+    };
     let popts = PlanOptions {
-        exact_match: selection.is_none(),
+        exact_match: true,
         selection,
         keep_extras: vec![],
-        skip: vec![],
+        skip,
         case_insensitive: false,
+        prune_unselected: true,
     };
     let (man, c3, p2) = (snap.manifest.clone(), clone.clone(), popts.clone());
     let cache_path = state.cache_path(&rec.slug);
@@ -316,8 +336,24 @@ pub async fn mirror_job(
     if m.import_servers {
         settings.servers = snap.manifest.servers.clone();
     }
-    let settings_changed = settings != rec.settings;
-    if settings_changed {
+    // Upstream content units seen, for the admin UI's "new" markers. On their
+    // own they are bookkeeping and do not warrant a new revision.
+    if let Some(mm) = settings.mirror.as_mut() {
+        mm.known = snap.manifest.content_units();
+    }
+    let known_only = {
+        let mut a = settings.clone();
+        let mut b = rec.settings.clone();
+        for x in [&mut a, &mut b] {
+            if let Some(mm) = x.mirror.as_mut() {
+                mm.known.clear();
+            }
+        }
+        a == b
+    };
+    let settings_changed = !known_only;
+    let settings_dirty = settings != rec.settings;
+    if settings_dirty {
         let js = serde_json::to_string(&settings)?;
         state
             .db

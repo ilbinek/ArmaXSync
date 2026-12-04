@@ -32,6 +32,7 @@ fn content_options(r: &RepoConfig) -> PlanOptions {
         keep_extras: r.keep_extras.clone(),
         skip: r.content.skip.clone(),
         case_insensitive: cfg!(windows),
+        prune_unselected: false,
     }
 }
 
@@ -414,6 +415,7 @@ impl Client {
             keep_extras: r.keep_extras.clone(),
             skip: r.content.skip.clone(),
             case_insensitive: cfg!(windows),
+            prune_unselected: false,
         };
         let mut cache = if req.deep {
             FileHashCache::in_memory()

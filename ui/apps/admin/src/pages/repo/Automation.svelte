@@ -1,17 +1,18 @@
 <script lang="ts">
   import { onMount } from "svelte";
   import cronstrue from "cronstrue";
-  import { Section, Field, Switch, TagListInput, PasswordInput, SaveBar, Button, Menu, Alert, EmptyState, useUnsavedGuard, snapshot, toast, toastError, errorText, date, ago } from "@axs/kit";
-  import { FolderSync, Timer, Plus, X, Download, Clock } from "@lucide/svelte";
-  import { get, put, patch, post, type RepoDetail, type MirrorSettings } from "../../api";
+  import { Section, Field, Switch, PasswordInput, SaveBar, Button, Menu, Alert, EmptyState, useUnsavedGuard, snapshot, toast, toastError, errorText, date, ago, bytes, confirmDialog, buildTree, selectedBytes, isSkipped, fromInclude, type TreeNode } from "@axs/kit";
+  import { FolderSync, Timer, Plus, X, Download, Clock, FolderTree } from "@lucide/svelte";
+  import { get, put, patch, post, mirrorsNew, type RepoDetail, type MirrorSettings, type MirrorBrowse, type MirrorSelection } from "../../api";
   import { openJob } from "../../session.svelte";
+  import MirrorFolders from "../../components/MirrorFolders.svelte";
 
   let { repo, onsaved }: { repo: RepoDetail; onsaved: () => void } = $props();
 
   type Schedule = { id?: number; kind: "build" | "mirror"; cron: string; enabled: boolean; last_run?: number | null; next_run?: number | null };
-  const blank: MirrorSettings = { url: "", login: null, password_sealed: null, import_events: true, import_hidden: true, import_servers: false, include: [] };
+  const blank: MirrorSettings = { url: "", login: null, password_sealed: null, import_events: true, import_hidden: true, import_servers: false, include: [], skip: [], include_new: null, known: [] };
   // svelte-ignore state_referenced_locally
-  let mirror = $state<MirrorSettings>(structuredClone($state.snapshot(repo.settings.mirror) ?? blank));
+  let mirror = $state<MirrorSettings>({ ...blank, ...structuredClone($state.snapshot(repo.settings.mirror) ?? {}) });
   // svelte-ignore state_referenced_locally
   let savedMirror = $state(snapshot(repo.settings.mirror ?? blank));
   let password = $state("");
@@ -19,6 +20,41 @@
   let savedSchedules = $state("[]");
   let saving = $state(false);
   let error = $state<string | null>(null);
+  let pickerOpen = $state(false);
+  // Upstream folders, once read by the picker.
+  let upstream = $state<MirrorBrowse | null>(null);
+
+  /** Skip list equivalent of the current selection, given the upstream tree. */
+  const selectionSkip = (tree: ReturnType<typeof buildTree>, m: MirrorSelection) => (mirrorsNew(m) ? m.skip : fromInclude(tree, m.include, m.skip));
+  const summary = $derived.by(() => {
+    const everything = mirrorsNew(mirror) && !mirror.skip.length;
+    let text = everything
+      ? "Everything"
+      : mirrorsNew(mirror)
+        ? `Everything except ${mirror.skip.length} folder${mirror.skip.length === 1 ? "" : "s"}`
+        : `Only ${mirror.include.length} folder${mirror.include.length === 1 ? "" : "s"}${mirror.skip.length ? `, without ${mirror.skip.length} subfolder${mirror.skip.length === 1 ? "" : "s"}` : ""}`;
+    if (upstream && !everything) {
+      const tree = buildTree(upstream.tree, upstream.size);
+      text += ` · ${bytes(selectedBytes(tree, selectionSkip(tree, mirror)))} of ${bytes(upstream.size)}`;
+    }
+    return text + (mirrorsNew(mirror) ? " · new addons are mirrored" : " · new addons wait until ticked");
+  });
+  /** Published folders the next pull removes (top-most only). */
+  function removals(): { path: string; bytes: number }[] {
+    if (!upstream) return [];
+    const tree = buildTree(upstream.tree, upstream.size);
+    const skip = selectionSkip(tree, mirror);
+    const out: { path: string; bytes: number }[] = [];
+    const walk = (ns: TreeNode[]) => {
+      for (const n of ns) {
+        if (isSkipped(skip, n.path)) {
+          if (n.local) out.push({ path: n.path, bytes: n.bytes });
+        } else walk(n.children);
+      }
+    };
+    walk(tree.roots);
+    return out;
+  }
 
   async function loadSchedules() {
     try {
@@ -52,6 +88,18 @@
     error = null;
     try {
       if (mirrorDirty && repo.mode === "managed") {
+        const gone = removals();
+        if (gone.length) {
+          const total = gone.reduce((a, g) => a + g.bytes, 0);
+          const ok = await confirmDialog({
+            title: `Remove ${bytes(total)} from this repository?`,
+            message: `The next pull removes ${gone.length === 1 ? "this folder, which is" : `these ${gone.length} folders, which are`} published now but no longer selected. Players lose ${gone.length === 1 ? "it" : "them"} on their next sync.`,
+            details: gone.map((g) => `${g.path} (${bytes(g.bytes)})`),
+            confirmLabel: "Save",
+            danger: true,
+          });
+          if (!ok) return;
+        }
         await patch(`/repos/${repo.slug}`, {
           settings: { mirror: mirror.url.trim() ? { ...$state.snapshot(mirror), url: mirror.url.trim() } : null },
           mirror_password: password || undefined,
@@ -105,8 +153,13 @@
             {#snippet children(id)}<PasswordInput {id} bind:value={password} placeholder={mirror.password_sealed ? "••••••••" : ""} />{/snippet}
           </Field>
         </div>
-        <Field label="Only these folders" hint="Empty = everything. Press Enter after each, e.g. @ace.">
-          {#snippet children(id)}<TagListInput {id} bind:values={mirror.include} placeholder="@ace" />{/snippet}
+        <Field label="Folders to mirror" hint="Folders you untick are not mirrored, and removed from this repository on the next pull.">
+          {#snippet children()}
+            <div class="row sel">
+              <span class="small grow">{summary}</span>
+              <Button size="sm" icon={FolderTree} disabled={urlBad} onclick={() => (pickerOpen = true)}>Choose folders…</Button>
+            </div>
+          {/snippet}
         </Field>
         <div class="stack tight">
           <Switch bind:checked={mirror.import_events} label="Import events" />
@@ -152,6 +205,20 @@
   </Section>
 
   {#if invalid}<Alert tone="warn">Fix the invalid cron expressions before saving.</Alert>{/if}
+  <MirrorFolders
+    bind:open={pickerOpen}
+    repo={repo.slug}
+    url={mirror.url}
+    login={mirror.login}
+    {password}
+    value={{ include: mirror.include, skip: mirror.skip, include_new: mirror.include_new }}
+    onapply={(sel, data) => {
+      mirror.include = sel.include;
+      mirror.skip = sel.skip;
+      mirror.include_new = sel.include_new;
+      upstream = data;
+    }}
+  />
   <SaveBar {dirty} {saving} {error} onsave={save} ondiscard={() => ((mirror = JSON.parse(savedMirror)), (password = ""), loadSchedules())} />
 </div>
 
@@ -159,4 +226,5 @@
   .narrowish { max-width: 900px; }
   .sch { display: flex; flex-direction: column; gap: 8px; padding: 10px 12px; }
   .cron { width: 170px; }
+  .sel { gap: 10px; padding: 8px 10px; border: 1px solid var(--line); border-radius: var(--r-sm); background: var(--surface-2); }
 </style>
