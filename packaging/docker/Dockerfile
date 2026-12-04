@@ -1,4 +1,5 @@
 # Multi-arch server image (linux/amd64, linux/arm64).
+# Builds from source (local builds; releases use Dockerfile.release).
 # Build: docker buildx build -f packaging/docker/Dockerfile --platform linux/amd64,linux/arm64 -t ghcr.io/ilbinek/armaxsync-server .
 FROM node:22-alpine AS ui
 WORKDIR /src/ui

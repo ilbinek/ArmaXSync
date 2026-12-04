@@ -6,6 +6,11 @@ Run `task release:bump -- X.Y.Z` to turn "Unreleased" into a version.
 
 ## [Unreleased]
 
+## [0.4.1] - 2026-12-04
+
+### Changed
+- Releases: the Docker image now packages the server binaries attached to the release instead of compiling them again, so it is published within minutes of the other downloads. Its contents are unchanged.
+
 ## [0.4.0] - 2026-12-04
 
 ### Added
