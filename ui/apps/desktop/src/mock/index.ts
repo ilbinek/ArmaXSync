@@ -30,11 +30,12 @@ const state = (s: Partial<RepoConfig["state"]>): RepoConfig["state"] => ({
 const repo = (r: Partial<RepoConfig> & { name: string; url: string }): RepoConfig => ({
   game: "arma3", login: null, password: null, destination: "D:\\ArmaMods\\" + r.name.replace(/\s+/g, ""), exact_match: false,
   auto_discover: true, notify: true, auto: false, connections: 0, max_speed: 0, connect_timeout_secs: null, read_timeout_secs: null,
-  accept_invalid_certs: false, keep_extras: [], prefer_modern: true, admin: null, state: state({}), ...r,
+  accept_invalid_certs: false, keep_extras: [], prefer_modern: true, admin: null, state: state({}),
+  content: { skip: [], include_new: true, known: [], new_skipped: [] }, ...r,
 });
 
 const repos: RepoConfig[] = EMPTY ? [] : [
-  repo({ name: "Task Force Sunday", url: "https://mods.tfsunday.eu/r/main", state: state({ revision: 41, remote_revision: 43, status: "updated", last_check: now - 0.2 * H, last_sync: now - 50 * H }) }),
+  repo({ name: "Task Force Sunday", url: "https://mods.tfsunday.eu/r/main", content: { skip: ["@acre2", "terrains/@cup_terrains_maps", "@tfs_maps/optionals"], include_new: false, known: [], new_skipped: ["@acre2"] }, state: state({ revision: 41, remote_revision: 43, status: "updated", last_check: now - 0.2 * H, last_sync: now - 50 * H }) }),
   repo({ name: "Vanilla+ Training", url: "https://mods.tfsunday.eu/r/training", notify: true, auto: true, state: state({ revision: 12, remote_revision: 12, status: "ok", last_check: now - 0.2 * H, last_sync: now - 200 * H }) }),
   repo({ name: "Old Ops Archive", url: "ftp://archive.example.org/arma3/", state: state({ revision: 7, remote_revision: 7, status: "error", last_check: now - 0.2 * H, last_sync: now - 2000 * H, last_error: "connection timed out (archive.example.org:21)" }) }),
 ];
@@ -91,12 +92,37 @@ function appState(): AppStateOut {
   };
 }
 
+// Mock repository folders: addons (some grouped under "terrains"), an addon
+// with an optional subfolder, and non-addon folders.
+const GB = 1_000_000_000;
+const mockAddons: [string, number][] = [
+  ["@CBA_A3", 0.04], ["@ace", 0.9], ["@task_force_radio", 0.3], ["@rhsusaf", 6.2], ["@rhsafrf", 7.1], ["@rhsgref", 3.4],
+  ["terrains/@cup_terrains_core", 4.8], ["terrains/@cup_terrains_maps", 21.5], ["@zen", 0.02], ["@lambs_danger", 0.01],
+  ["@tfs_core", 1.2], ["@tfs_maps", 18.3], ["@enhanced_movement", 0.05], ["@3den_enhanced", 0.03], ["@acre2", 0.2],
+];
+function mockTree(dest: string | null): RepoInfo["tree"] {
+  const out: RepoInfo["tree"] = [];
+  const onDisk = (p: string) => !!dest && !p.includes("acre2") && !p.includes("cup_terrains_maps");
+  out.push({ path: "terrains", bytes: (4.8 + 21.5) * GB, files: 820, addon: false, local: !!dest });
+  for (const [p, g] of mockAddons) {
+    out.push({ path: p, bytes: g * GB, files: Math.round(g * 40) + 3, addon: true, local: onDisk(p) });
+    out.push({ path: `${p}/addons`, bytes: g * GB * (p === "@tfs_maps" ? 0.6 : 0.98), files: Math.round(g * 40), addon: false, local: onDisk(p) });
+    out.push({ path: `${p}/keys`, bytes: 600, files: 1, addon: false, local: onDisk(p) });
+  }
+  out.push({ path: "@tfs_maps/optionals", bytes: 18.3 * GB * 0.4, files: 12, addon: false, local: true });
+  out.push({ path: "userconfig", bytes: 40_000, files: 6, addon: false, local: !!dest });
+  out.push({ path: "userconfig/ace", bytes: 30_000, files: 4, addon: false, local: !!dest });
+  out.push({ path: "userconfig/tfar", bytes: 10_000, files: 2, addon: false, local: !!dest });
+  return out;
+}
+
 function info(name: string): RepoInfo {
   if (name === "Old Ops Archive") throw "connection timed out (archive.example.org:21)";
   const r = repos.find((x) => x.name === name)!;
   return {
-    revision: r.state.remote_revision ?? 1, source: "Modern", files: 18_432, size: 92_400_000_000,
-    addons: addonNames.slice(0, 12),
+    revision: r.state.remote_revision ?? 1, source: "Modern", files: 18_432, size: mockAddons.reduce((s, [, g]) => s + g * GB, 40_000),
+    addons: mockAddons.map(([p]) => p.split("/").pop()!),
+    tree: mockTree(r.destination), addon_paths: mockAddons.map(([p]) => p), content: structuredClone(r.content),
     events: [
       { name: "Sunday Op", description: "Main operation, Sundays 19:00 CET", addons: [{ name: "@CBA_A3", optional: false }, { name: "@ace", optional: false }, { name: "@task_force_radio", optional: false }, { name: "@rhsusaf", optional: false }, { name: "@lambs_danger", optional: true }], userconfig: [] },
       { name: "Wednesday Training", description: "Lightweight, vanilla terrains", addons: [{ name: "@CBA_A3", optional: false }, { name: "@ace", optional: false }, { name: "@zen", optional: true }], userconfig: [] },
@@ -157,6 +183,19 @@ export async function invoke(cmd: string, a: any = {}): Promise<any> {
       if (i >= 0) repos[i] = a.repo; else repos.push(a.repo);
       return;
     }
+    case "repo_content_save": {
+      const r = repos.find((x) => x.name === a.name)!;
+      const old = r.content.skip;
+      const under = (p: string, q: string) => p.toLowerCase() === q.toLowerCase() || p.toLowerCase().startsWith(q.toLowerCase() + "/");
+      r.content = { ...r.content, skip: a.skip, include_new: a.include_new, new_skipped: r.content.new_skipped.filter((n) => a.skip.includes(n)) };
+      const tree = mockTree(r.destination);
+      return (a.skip as string[])
+        .filter((p) => !old.some((o) => under(p, o)))
+        .map((p) => tree.find((t) => t.path === p))
+        .filter((t) => t?.local)
+        .map((t) => ({ path: t!.path, bytes: t!.bytes }));
+    }
+    case "repo_purge": return (a.paths as string[]).length * 1_000_000_000;
     case "repo_remove": repos.splice(repos.findIndex((r) => r.name === a.name), 1); return;
     case "sync_plan": {
       const ops = [

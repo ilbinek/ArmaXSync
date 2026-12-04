@@ -15,6 +15,9 @@ use axs_model::{FileEntry, Manifest};
 pub struct PlanOptions {
     /// Only these repository sub-paths (event / modset selection); `None` = all.
     pub selection: Option<Vec<String>>,
+    /// Repository sub-paths the user chose not to download. Their local
+    /// copies are neither updated nor deleted.
+    pub skip: Vec<String>,
     /// Remove extra files at the destination root as well (legacy "exact match").
     pub exact_match: bool,
     /// Folders whose extra local content is kept (user "hide extra content").
@@ -88,12 +91,22 @@ fn fold(s: &str, ci: bool) -> String {
     }
 }
 
-/// Repository files and directories targeted by a selection.
-fn targets<'a>(m: &'a Manifest, opts: &PlanOptions) -> (Vec<&'a FileEntry>, Vec<String>) {
-    let sel = |p: &str| match &opts.selection {
+fn in_selection(p: &str, opts: &PlanOptions) -> bool {
+    match &opts.selection {
         None => true,
         Some(s) => s.iter().any(|pre| is_under(p, pre, opts.case_insensitive)),
-    };
+    }
+}
+
+fn skipped(p: &str, opts: &PlanOptions) -> bool {
+    opts.skip
+        .iter()
+        .any(|pre| is_under(p, pre, opts.case_insensitive))
+}
+
+/// Repository files and directories targeted by a selection.
+fn targets<'a>(m: &'a Manifest, opts: &PlanOptions) -> (Vec<&'a FileEntry>, Vec<String>) {
+    let sel = |p: &str| in_selection(p, opts) && !skipped(p, opts);
     let files: Vec<&FileEntry> = m.files.iter().filter(|f| sel(&f.path)).collect();
     let mut dirs: HashSet<String> = HashSet::new();
     for d in &m.dirs {
@@ -288,7 +301,16 @@ pub fn plan(m: &Manifest, local: &LocalSnapshot, opts: &PlanOptions) -> SyncPlan
         .collect();
     let mut keep: Vec<&str> = m.hidden_paths.iter().map(String::as_str).collect();
     keep.extend(opts.keep_extras.iter().map(String::as_str));
-    let mut scan_dirs: Vec<&str> = dirs.iter().map(String::as_str).collect();
+    // Skipped content is left alone wherever it sits.
+    keep.extend(opts.skip.iter().map(String::as_str));
+    // Only folders inside the selection are cleaned: an ancestor added because
+    // it holds a selected entry (`group` for `group/@ace`) may contain
+    // unselected siblings.
+    let mut scan_dirs: Vec<&str> = dirs
+        .iter()
+        .map(String::as_str)
+        .filter(|d| in_selection(d, opts))
+        .collect();
     if opts.exact_match && opts.selection.is_none() {
         scan_dirs.insert(0, "");
     }
@@ -333,6 +355,55 @@ pub fn plan(m: &Manifest, local: &LocalSnapshot, opts: &PlanOptions) -> SyncPlan
         }
     }
     plan.ops = ops;
+    plan
+}
+
+/// Fingerprint of the content a selection targets: blake3 over the sorted
+/// `(path, sha1)` of its files and its directories. Equal digests mean a sync
+/// with these options has nothing new to fetch.
+pub fn selection_digest(m: &Manifest, opts: &PlanOptions) -> String {
+    let (files, dirs) = targets(m, opts);
+    let mut items: Vec<String> = files
+        .iter()
+        .map(|f| format!("f\0{}\0{}", fold(&f.path, opts.case_insensitive), f.sha1))
+        .chain(
+            dirs.iter()
+                .map(|d| format!("d\0{}", fold(d, opts.case_insensitive))),
+        )
+        .collect();
+    items.sort();
+    let mut h = blake3::Hasher::new();
+    for i in &items {
+        h.update(i.as_bytes());
+        h.update(b"\n");
+    }
+    h.finalize().to_hex().to_string()
+}
+
+/// Delete the local copies of `paths` (repository-relative) that exist under
+/// `root`. Callers validate the paths; this only plans.
+pub fn purge_plan(root: &Path, revision: u32, paths: &[String]) -> SyncPlan {
+    let mut plan = SyncPlan {
+        revision,
+        ..Default::default()
+    };
+    let mut done: Vec<&str> = vec![];
+    let mut sorted: Vec<&String> = paths.iter().collect();
+    sorted.sort_by_key(|p| p.len());
+    for p in sorted {
+        if p.is_empty() || done.iter().any(|d| is_under(p, d, true)) {
+            continue;
+        }
+        let Ok(md) = std::fs::symlink_metadata(join_rel(root, p)) else {
+            continue;
+        };
+        done.push(p);
+        plan.ops.push(Op::Delete {
+            path: p.clone(),
+            dir: md.is_dir(),
+        });
+        plan.delete_count += 1;
+    }
     plan
 }
 
@@ -517,5 +588,125 @@ mod tests {
         };
         let p = plan(&manifest(), &l, &opts);
         assert_eq!(p.fetch_count, 1);
+    }
+
+    fn deletes(p: &SyncPlan) -> Vec<&str> {
+        p.ops
+            .iter()
+            .filter_map(|o| match o {
+                Op::Delete { path, .. } => Some(path.as_str()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn fetches(p: &SyncPlan) -> Vec<&str> {
+        p.ops
+            .iter()
+            .filter_map(|o| match o {
+                Op::Fetch { path, .. } => Some(path.as_str()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn skipped_addon_is_neither_fetched_nor_deleted() {
+        let mut l = LocalSnapshot::default();
+        for d in ["@b", "@b/addons"] {
+            l.entries.insert(d.into(), le(true, 0, None));
+        }
+        l.entries
+            .insert("@b/addons/old.pbo".into(), le(false, 3, None));
+        let opts = PlanOptions {
+            skip: vec!["@B".into()],
+            exact_match: true,
+            case_insensitive: true,
+            ..Default::default()
+        };
+        let p = plan(&manifest(), &l, &opts);
+        assert_eq!(fetches(&p), ["@a/addons/a.pbo", "readme.txt"]);
+        assert!(deletes(&p).is_empty(), "{:?}", p.ops);
+        assert!(!p
+            .ops
+            .iter()
+            .any(|o| matches!(o, Op::Mkdir { path } if path.starts_with("@b"))));
+    }
+
+    #[test]
+    fn skipped_subfolder_inside_addon() {
+        let mut m = manifest();
+        m.dirs.push("@a/optionals".into());
+        m.files.push(fe("@a/optionals/o.pbo", 7, "oo"));
+        let mut l = LocalSnapshot::default();
+        for d in ["@a", "@a/addons", "@a/optionals"] {
+            l.entries.insert(d.into(), le(true, 0, None));
+        }
+        l.entries
+            .insert("@a/optionals/mine.pbo".into(), le(false, 1, None));
+        let opts = PlanOptions {
+            skip: vec!["@a/optionals".into()],
+            ..Default::default()
+        };
+        let p = plan(&m, &l, &opts);
+        assert_eq!(
+            fetches(&p),
+            ["@a/addons/a.pbo", "@b/addons/b.pbo", "readme.txt"]
+        );
+        assert!(deletes(&p).is_empty(), "{:?}", p.ops);
+    }
+
+    #[test]
+    fn nested_selection_keeps_siblings() {
+        let mut m = manifest();
+        m.dirs = vec![
+            "group".into(),
+            "group/@ace".into(),
+            "group/@ace/addons".into(),
+            "group/@cba".into(),
+            "group/@cba/addons".into(),
+        ];
+        m.files = vec![
+            fe("group/@ace/addons/ace.pbo", 1, "a"),
+            fe("group/@cba/addons/cba.pbo", 1, "c"),
+        ];
+        m.addons = vec!["group/@ace".into(), "group/@cba".into()];
+        let mut l = LocalSnapshot::default();
+        for d in ["group", "group/@cba", "group/@cba/addons", "group/other"] {
+            l.entries.insert(d.into(), le(true, 0, None));
+        }
+        let opts = PlanOptions {
+            selection: Some(vec!["group/@ace".into()]),
+            ..Default::default()
+        };
+        let p = plan(&m, &l, &opts);
+        assert_eq!(fetches(&p), ["group/@ace/addons/ace.pbo"]);
+        assert!(deletes(&p).is_empty(), "{:?}", p.ops);
+        // Same through a skip list.
+        let opts = PlanOptions {
+            skip: vec!["group/@cba".into()],
+            ..Default::default()
+        };
+        let p = plan(&m, &l, &opts);
+        assert_eq!(deletes(&p), ["group/other"]);
+    }
+
+    #[test]
+    fn purge_only_existing_paths() {
+        let dir = std::env::temp_dir().join(format!("axs-purge-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("@b/addons")).unwrap();
+        std::fs::write(dir.join("@b/addons/b.pbo"), b"x").unwrap();
+        std::fs::create_dir_all(dir.join("@a")).unwrap();
+        let p = purge_plan(
+            &dir,
+            1,
+            &["@b/addons".into(), "@b".into(), "@missing".into()],
+        );
+        assert_eq!(deletes(&p), ["@b"]);
+        let r = crate::exec::execute_deletes(&p, &dir, std::sync::Arc::new(|_| {}));
+        assert!(r.ok());
+        assert!(!dir.join("@b").exists());
+        assert!(dir.join("@a").exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

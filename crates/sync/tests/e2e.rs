@@ -57,6 +57,21 @@ async fn sync_once(
     exact: bool,
     segment: u64,
 ) -> (SyncPlan, ExecReport, u64) {
+    let opts = PlanOptions {
+        exact_match: exact,
+        case_insensitive: cfg!(windows),
+        ..Default::default()
+    };
+    sync_with(port, dest, prefer_modern, &opts, segment).await
+}
+
+async fn sync_with(
+    port: u16,
+    dest: &Path,
+    prefer_modern: bool,
+    opts: &PlanOptions,
+    segment: u64,
+) -> (SyncPlan, ExecReport, u64) {
     let t = Transport::new(
         Endpoint::parse(&format!("http://127.0.0.1:{port}/repo"), None, None).unwrap(),
     )
@@ -70,14 +85,9 @@ async fn sync_once(
             SourceKind::Legacy
         }
     );
-    let opts = PlanOptions {
-        exact_match: exact,
-        case_insensitive: cfg!(windows),
-        ..Default::default()
-    };
     let local =
-        snapshot_local(dest, &snap.manifest, &opts, &mut FileHashCache::in_memory()).unwrap();
-    let p = plan(&snap.manifest, &local, &opts);
+        snapshot_local(dest, &snap.manifest, opts, &mut FileHashCache::in_memory()).unwrap();
+    let p = plan(&snap.manifest, &local, opts);
     let bytes = Arc::new(AtomicU64::new(0));
     let b2 = bytes.clone();
     let events: EventFn = Arc::new(move |e| {
@@ -234,4 +244,54 @@ async fn broken_zip_falls_back_to_plain_file() {
         assert!(r.ok(), "{:?}", r.failed);
         assert_eq!(std::fs::read(d.join("@m/addons/a.pbo")).unwrap(), data);
     }
+}
+
+/// Skipped folders are not downloaded and their local copies survive exact
+/// match; unskipping downloads them; purging removes them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn selective_sync() {
+    let www = tempfile::tempdir().unwrap();
+    let dest = tempfile::tempdir().unwrap();
+    let src = www.path();
+    write(src, "@ace/addons/ace.pbo", &pseudo(20_000, 1));
+    write(src, "@ace/optionals/opt.pbo", &pseudo(10_000, 2));
+    write(src, "@cba/addons/cba.pbo", &pseudo(20_000, 3));
+    let port = serve(src).await;
+    build(src, port, false);
+    // An old local copy of the skipped addon.
+    write(dest.path(), "@cba/addons/old.pbo", b"old");
+    let opts = PlanOptions {
+        exact_match: true,
+        skip: vec!["@cba".into(), "@ace/optionals".into()],
+        case_insensitive: cfg!(windows),
+        ..Default::default()
+    };
+    for modern in [true, false] {
+        let (p, r, _) = sync_with(port, dest.path(), modern, &opts, 0).await;
+        assert!(r.ok(), "{:?}", r.failed);
+        assert!(p.delete_count == 0, "{:?}", p.ops);
+        assert!(dest.path().join("@ace/addons/ace.pbo").exists());
+        assert!(!dest.path().join("@ace/optionals").exists());
+        assert!(!dest.path().join("@cba/addons/cba.pbo").exists());
+        assert!(dest.path().join("@cba/addons/old.pbo").exists());
+    }
+
+    // Unskip: everything arrives, the stale file goes.
+    let all = PlanOptions {
+        exact_match: true,
+        case_insensitive: cfg!(windows),
+        ..Default::default()
+    };
+    let (_, r, _) = sync_with(port, dest.path(), true, &all, 0).await;
+    assert!(r.ok(), "{:?}", r.failed);
+    assert_same(src, dest.path());
+    assert!(!dest.path().join("@cba/addons/old.pbo").exists());
+
+    // Skip again and purge the local copy.
+    let p = purge_plan(dest.path(), 1, &["@cba".into()]);
+    let r = execute_deletes(&p, dest.path(), Arc::new(|_| {}));
+    assert!(r.ok());
+    assert!(!dest.path().join("@cba").exists());
+    let (p, _, _) = sync_with(port, dest.path(), true, &opts, 0).await;
+    assert_eq!(p.fetch_count, 0, "{:?}", p.ops);
 }

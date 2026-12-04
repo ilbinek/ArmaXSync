@@ -87,7 +87,7 @@ impl Client {
                     .ok_or_else(|| ClientError::Invalid(format!("event {ev:?} not found")))?;
                 axs_launcher::event_modset(&r.name, e)
             }
-            None => axs_launcher::repository_modset(&r.name, &snap.manifest),
+            None => axs_launcher::repository_modset(&r.name, &snap.manifest, &r.content.skip),
         };
         let mut p = self.profile(profile);
         axs_launcher::upsert_modset(&mut p.groups, group);

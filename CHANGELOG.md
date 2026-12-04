@@ -6,6 +6,20 @@ Run `task release:bump -- X.Y.Z` to turn "Unreleased" into a version.
 
 ## [Unreleased]
 
+## [0.3.1] - 2026-12-04
+
+### Added
+- Choose what to download from a repository. The new **Content** tab lists every folder of the repository with its size. Untick any addon or subfolder, and syncs no longer download, update or delete it.
+  - **Download new mods automatically** (on by default). When off, addons added to the repository later stay excluded and are marked *new*.
+  - When you exclude folders that are already downloaded, the app offers to delete them to free space.
+  - The repository modset no longer selects excluded addons, so *Play* does not report them as missing. Events warn when one of their required addons is excluded.
+  - A repository whose excluded content changed while the rest did not stays *Up to date*.
+  - CLI: `repo content`, `repo skip`, `repo unskip`, `repo purge` and `repo set --include-new`.
+
+### Fixed
+- Event syncs no longer delete other addons that sit next to the event's addons in the same parent folder (for example `group/@cba` when the event uses `group/@ace`).
+- Server deb/rpm: upgrading no longer hands `/var/lib/armaxsync` to the `armaxsync` user when the service runs as another user (`User=` in a drop-in), which stopped the server from starting.
+
 ## [0.3.0] - 2026-12-03
 
 ### Added

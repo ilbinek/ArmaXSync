@@ -11,8 +11,11 @@ mod plan;
 mod remote;
 mod status;
 
-pub use exec::{execute, EventFn, ExecOptions, ExecReport, Method, SyncEvent};
-pub use plan::{plan, snapshot_local, LocalEntry, LocalSnapshot, Op, PlanOptions, SyncPlan};
+pub use exec::{execute, execute_deletes, EventFn, ExecOptions, ExecReport, Method, SyncEvent};
+pub use plan::{
+    plan, purge_plan, selection_digest, snapshot_local, LocalEntry, LocalSnapshot, Op, PlanOptions,
+    SyncPlan,
+};
 pub use remote::{
     fetch_autoconfig, fetch_legacy, fetch_snapshot, legacy_to_manifest, RemoteSnapshot, SourceKind,
 };

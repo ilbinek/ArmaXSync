@@ -32,7 +32,21 @@ export type RepoState = {
   last_check: number | null;
   last_sync: number | null;
   last_error: string | null;
+  content_digest?: string | null;
 };
+
+/** Which parts of a repository are downloaded (see content.ts). */
+export type ContentSelection = {
+  /** Repository-relative folders that are not downloaded. */
+  skip: string[];
+  /** Download addons and folders that appear later. */
+  include_new: boolean;
+  known: string[];
+  /** Folders skipped automatically because they were new. */
+  new_skipped: string[];
+};
+
+export type TreeDir = { path: string; bytes: number; files: number; addon: boolean; local: boolean };
 
 export type RepoConfig = {
   name: string;
@@ -52,6 +66,7 @@ export type RepoConfig = {
   accept_invalid_certs: boolean;
   keep_extras: string[];
   prefer_modern: boolean;
+  content: ContentSelection;
   admin: AdminSettings | null;
   state: RepoState;
 };
@@ -143,6 +158,9 @@ export type RepoInfo = {
   servers: ServerDef[];
   files: number;
   size: number;
+  tree: TreeDir[];
+  addon_paths: string[];
+  content: ContentSelection;
 };
 
 export type PlanOp =

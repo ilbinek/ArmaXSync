@@ -23,6 +23,27 @@ pub enum RepoCmd {
     Set(SetArgs),
     /// Configure local build settings (repository administration).
     Admin(AdminArgs),
+    /// Show the repository's folders and which of them are downloaded.
+    Content {
+        name: String,
+        /// Only list folders down to this depth (1 = top level).
+        #[arg(long, default_value_t = 2)]
+        depth: usize,
+    },
+    /// Stop downloading these repository folders (local copies are kept).
+    Skip {
+        name: String,
+        #[arg(required = true)]
+        paths: Vec<String>,
+    },
+    /// Download these repository folders again.
+    Unskip {
+        name: String,
+        #[arg(required = true)]
+        paths: Vec<String>,
+    },
+    /// Delete the local copies of skipped folders (all skipped ones by default).
+    Purge { name: String, paths: Vec<String> },
 }
 
 #[derive(Args)]
@@ -81,6 +102,9 @@ pub struct SetArgs {
     keep_extras: Vec<String>,
     #[arg(long)]
     prefer_modern: Option<bool>,
+    /// Download addons and folders that appear in the repository later.
+    #[arg(long)]
+    include_new: Option<bool>,
 }
 
 #[derive(Args)]
@@ -160,6 +184,17 @@ fn print_repo(r: &RepoConfig, ctx: &Ctx) {
             .unwrap_or_else(|| "-".into()),
         r.state.status
     );
+    if !r.content.skip.is_empty() || !r.content.include_new {
+        println!(
+            "  skipped:      {}   download new content: {}",
+            if r.content.skip.is_empty() {
+                "-".to_owned()
+            } else {
+                r.content.skip.join(", ")
+            },
+            r.content.include_new
+        );
+    }
     if let Some(a) = &r.admin {
         println!(
             "  admin path:   {}",
@@ -274,6 +309,9 @@ pub async fn run(cmd: RepoCmd, client: &mut Client, ctx: &Ctx) -> anyhow::Result
             if let Some(v) = a.read_timeout {
                 r.read_timeout_secs = Some(v);
             }
+            if let Some(v) = a.include_new {
+                r.content.include_new = v;
+            }
             if !a.keep_extras.is_empty() {
                 r.keep_extras = a
                     .keep_extras
@@ -318,6 +356,131 @@ pub async fn run(cmd: RepoCmd, client: &mut Client, ctx: &Ctx) -> anyhow::Result
             r.admin = Some(s);
             client.save_repo(r)?;
         }
+        RepoCmd::Content { name, depth } => content(client, &name, depth, ctx).await?,
+        RepoCmd::Skip { name, paths } => {
+            let mut r = client.repo(&name)?.clone();
+            for p in paths {
+                let p = axs_model::paths::sanitize_rel_path(&p)
+                    .with_context(|| format!("invalid path {p:?}"))?;
+                if !r.content.is_skipped(&p) {
+                    r.content
+                        .skip
+                        .retain(|s| !axs_model::paths::is_under(s, &p, true));
+                    r.content.skip.push(p);
+                }
+            }
+            r.content.skip.sort_by_key(|s| s.to_lowercase());
+            r.state.content_digest = None;
+            client.save_repo(r)?;
+        }
+        RepoCmd::Unskip { name, paths } => {
+            let mut r = client.repo(&name)?.clone();
+            for p in &paths {
+                let p = axs_model::paths::sanitize_rel_path(p)
+                    .with_context(|| format!("invalid path {p:?}"))?;
+                anyhow::ensure!(
+                    r.content
+                        .skip
+                        .iter()
+                        .any(|s| axs_model::paths::is_under(s, &p, true)),
+                    "{p:?} is not skipped itself (unskip the folder that was skipped)"
+                );
+                r.content
+                    .skip
+                    .retain(|s| !axs_model::paths::is_under(s, &p, true));
+                r.content
+                    .new_skipped
+                    .retain(|s| !axs_model::paths::is_under(s, &p, true));
+            }
+            r.state.content_digest = None;
+            if r.state.status == axs_sync::RepoStatus::Ok {
+                r.state.status = axs_sync::RepoStatus::Updated;
+            }
+            client.save_repo(r)?;
+        }
+        RepoCmd::Purge { name, paths } => {
+            let freed = client.purge(&name, &paths)?;
+            if ctx.json {
+                output::json_line(&serde_json::json!({"freed": freed}));
+            } else {
+                println!("Freed {}.", output::bytes(freed));
+            }
+        }
     }
     Ok(crate::exit::OK)
+}
+
+async fn content(client: &mut Client, name: &str, depth: usize, ctx: &Ctx) -> anyhow::Result<()> {
+    let mut r = client.repo(name)?.clone();
+    let t = client.transport(&r)?;
+    let snap = axs_sync::fetch_snapshot(&t, r.prefer_modern).await?;
+    if r.content.reconcile(&snap.manifest) {
+        client.save_repo(r.clone())?;
+    }
+    let m = &snap.manifest;
+    let sizes = m.dir_sizes();
+    let is_new = |p: &str| {
+        r.content
+            .new_skipped
+            .iter()
+            .any(|n| n.eq_ignore_ascii_case(p))
+    };
+    for (path, (bytes, files)) in &sizes {
+        let level = path.matches('/').count() + 1;
+        if level > depth {
+            continue;
+        }
+        let skipped = r.content.is_skipped(path);
+        // Partially selected: something below is skipped.
+        let partial = !skipped
+            && r.content
+                .skip
+                .iter()
+                .any(|s| axs_model::paths::is_under(s, path, true));
+        let addon = m.addons.iter().any(|a| a.eq_ignore_ascii_case(path));
+        let local = r
+            .destination
+            .as_ref()
+            .map(|d| axs_model::paths::join_rel(d, path).is_dir())
+            .unwrap_or(false);
+        if ctx.json {
+            output::json_line(&serde_json::json!({
+                "path": path, "bytes": bytes, "files": files, "addon": addon,
+                "skipped": skipped, "partial": partial, "local": local, "new": is_new(path),
+            }));
+            continue;
+        }
+        let mark = if skipped {
+            "[ ]"
+        } else if partial {
+            "[~]"
+        } else {
+            "[x]"
+        };
+        let name = axs_model::paths::file_name(path);
+        println!(
+            "{mark} {:indent$}{name:<width$} {:>10}{}{}",
+            "",
+            output::bytes(*bytes),
+            if local { "  on disk" } else { "" },
+            if is_new(path) { "  NEW" } else { "" },
+            indent = (level - 1) * 2,
+            width = 40usize.saturating_sub((level - 1) * 2),
+        );
+    }
+    if !ctx.json {
+        let selected: u64 = m
+            .files
+            .iter()
+            .filter(|f| !r.content.is_skipped(&f.path))
+            .map(|f| f.size)
+            .sum();
+        println!(
+            "Selected {} of {}. Download new content: {}.",
+            output::bytes(selected),
+            output::bytes(m.total_size()),
+            r.content.include_new
+        );
+    }
+    Ok(())
 }

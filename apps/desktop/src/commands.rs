@@ -150,17 +150,57 @@ pub struct RepoInfo {
     servers: Vec<axs_model::ServerDef>,
     files: usize,
     size: u64,
+    /// Every folder of the repository, for the content picker.
+    tree: Vec<TreeDir>,
+    /// Addon paths (full, `/`-separated), parallel to `tree[].addon`.
+    addon_paths: Vec<String>,
+    content: axs_client::ContentSelection,
+}
+
+#[derive(Serialize)]
+pub struct TreeDir {
+    path: String,
+    bytes: u64,
+    files: usize,
+    addon: bool,
+    /// The folder exists in the download folder.
+    local: bool,
 }
 
 #[tauri::command]
 pub async fn repo_info(st: State<'_, AppState>, name: String) -> CmdResult<RepoInfo> {
-    let c = client(&st)?;
-    let r = c.repo(&name).map_err(err)?.clone();
+    let mut c = client(&st)?;
+    let mut r = c.repo(&name).map_err(err)?.clone();
     let t = c.transport(&r).map_err(err)?;
     let s = axs_sync::fetch_snapshot(&t, r.prefer_modern)
         .await
         .map_err(err)?;
+    if r.content.reconcile(&s.manifest) {
+        c.save_repo(r.clone()).map_err(err)?;
+    }
+    let dest = r.destination.clone();
+    let (m, d2) = (s.manifest.clone(), dest.clone());
+    let tree = tauri::async_runtime::spawn_blocking(move || {
+        m.dir_sizes()
+            .into_iter()
+            .map(|(path, (bytes, files))| TreeDir {
+                addon: m.addons.iter().any(|a| a.eq_ignore_ascii_case(&path)),
+                local: d2
+                    .as_ref()
+                    .map(|d| axs_model::paths::join_rel(d, &path).is_dir())
+                    .unwrap_or(false),
+                path,
+                bytes,
+                files,
+            })
+            .collect::<Vec<_>>()
+    })
+    .await
+    .map_err(err)?;
     Ok(RepoInfo {
+        tree,
+        addon_paths: s.manifest.addons.clone(),
+        content: r.content.clone(),
         revision: s.manifest.revision,
         source: format!("{:?}", s.source),
         files: s.manifest.files.len(),
@@ -175,6 +215,100 @@ pub async fn repo_info(st: State<'_, AppState>, name: String) -> CmdResult<RepoI
         changelogs: s.manifest.changelogs,
         servers: s.manifest.servers,
     })
+}
+
+#[derive(Serialize)]
+pub struct LocalPath {
+    path: String,
+    bytes: u64,
+}
+
+/// Minimal skip list: sanitized, deduplicated, no entry below another.
+fn normalize_skip(skip: Vec<String>) -> Vec<String> {
+    let mut v: Vec<String> = skip
+        .iter()
+        .filter_map(|p| axs_model::paths::sanitize_rel_path(p))
+        .collect();
+    v.sort_by_key(|p| (p.matches('/').count(), p.to_lowercase()));
+    let mut out: Vec<String> = vec![];
+    for p in v {
+        if !out.iter().any(|o| axs_model::paths::is_under(&p, o, true)) {
+            out.push(p);
+        }
+    }
+    out.sort_by_key(|p| p.to_lowercase());
+    out
+}
+
+/// Save the content selection. Returns the newly excluded folders that exist
+/// in the download folder, with their size, so the UI can offer to delete them.
+#[tauri::command]
+pub async fn repo_content_save(
+    st: State<'_, AppState>,
+    name: String,
+    skip: Vec<String>,
+    include_new: bool,
+) -> CmdResult<Vec<LocalPath>> {
+    let dirs = st.dirs.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut c = Client::open(dirs).map_err(err)?;
+        let mut r = c.repo(&name).map_err(err)?.clone();
+        let old = r.content.clone();
+        let skip = normalize_skip(skip);
+        r.content.skip = skip.clone();
+        r.content.include_new = include_new;
+        r.content
+            .new_skipped
+            .retain(|n| skip.iter().any(|s| s.eq_ignore_ascii_case(n)));
+        // The digest of the previous selection no longer applies.
+        if r.content.skip != old.skip {
+            r.state.content_digest = None;
+            // Content that is no longer excluded still has to be downloaded.
+            let added = old.skip.iter().any(|o| !r.content.is_skipped(o));
+            if added && r.state.status == axs_sync::RepoStatus::Ok {
+                r.state.status = axs_sync::RepoStatus::Updated;
+            }
+        }
+        c.save_repo(r.clone()).map_err(err)?;
+        let mut out = vec![];
+        for p in skip.iter().filter(|p| !old.is_skipped(p)) {
+            let bytes = c
+                .local_usage(&r.name, std::slice::from_ref(p))
+                .map_err(err)?;
+            let exists = r
+                .destination
+                .as_ref()
+                .map(|d| axs_model::paths::join_rel(d, p).exists())
+                .unwrap_or(false);
+            if exists {
+                out.push(LocalPath {
+                    path: p.clone(),
+                    bytes,
+                });
+            }
+        }
+        Ok(out)
+    })
+    .await
+    .map_err(err)?
+}
+
+/// Delete local copies of excluded folders; returns the bytes freed.
+#[tauri::command]
+pub async fn repo_purge(
+    st: State<'_, AppState>,
+    name: String,
+    paths: Vec<String>,
+) -> CmdResult<u64> {
+    let dirs = st.dirs.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        Client::open(dirs)
+            .map_err(err)?
+            .purge(&name, &paths)
+            .map_err(err)
+    })
+    .await
+    .map_err(err)?
 }
 
 #[derive(Deserialize, Default)]

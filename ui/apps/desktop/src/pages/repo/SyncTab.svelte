@@ -1,10 +1,18 @@
 <script lang="ts">
   import { Section, Button, Field, PathInput, Switch, Progress, Alert, Stat, Sparkline, bytes, speed, duration, toast, toastError, confirmDialog } from "@axs/kit";
-  import { Download, Eye, X, ChevronRight, FilePlus2, FilePen, FileX2, FolderX, CircleCheck } from "@lucide/svelte";
+  import { Download, Eye, X, ChevronRight, FilePlus2, FilePen, FileX2, FolderX, CircleCheck, FolderTree } from "@lucide/svelte";
   import { call, pickFolder, type RepoConfig, type RepoInfo, type SyncOutcome, type PlanOp } from "../../api";
   import { app, refresh, startSync, cancelSync } from "../../store.svelte";
+  import { buildTree, selectedBytes } from "../../content";
 
-  let { repo, info }: { repo: RepoConfig; info: RepoInfo | null } = $props();
+  let { repo, info, onchoose }: { repo: RepoConfig; info: RepoInfo | null; onchoose: () => void } = $props();
+
+  const skip = $derived(info?.content.skip ?? repo.content.skip);
+  const selection = $derived.by(() => {
+    if (!skip.length) return { label: "Whole repository", hint: "Every addon in the repository." };
+    const size = info ? ` · ${bytes(selectedBytes(buildTree(info.tree, info.size), skip))} of ${bytes(info.size)}` : "";
+    return { label: "Selected content", hint: `${skip.length} folder${skip.length === 1 ? "" : "s"} excluded${size}.` };
+  });
 
   let event = $state("");
   // svelte-ignore state_referenced_locally
@@ -103,12 +111,15 @@
       </div>
     {:else}
       <div class="form-grid">
-        <Field label="What to download" hint={event ? info?.events.find((e) => e.name === event)?.description ?? "" : "Every addon in the repository."}>
+        <Field label="What to download" hint={event ? info?.events.find((e) => e.name === event)?.description ?? "" : selection.hint}>
           {#snippet children(id)}
-            <select {id} bind:value={event} onchange={() => (plan = null)}>
-              <option value="">Whole repository</option>
+            <div class="row tight">
+            <select {id} bind:value={event} onchange={() => (plan = null)} class="grow">
+              <option value="">{selection.label}</option>
               {#each info?.events ?? [] as e}<option value={e.name}>Event: {e.name} ({e.addons.length} addons)</option>{/each}
             </select>
+            <Button icon={FolderTree} onclick={onchoose}>Choose content…</Button>
+            </div>
           {/snippet}
         </Field>
         <Field label="Download folder" required>

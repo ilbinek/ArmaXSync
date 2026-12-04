@@ -242,6 +242,50 @@ impl Manifest {
     pub fn total_size(&self) -> u64 {
         self.files.iter().map(|f| f.size).sum()
     }
+
+    /// Units of content a user selects as a whole and that "new content"
+    /// detection compares: every addon folder plus each top-level entry that
+    /// is neither an addon nor a folder holding addons.
+    pub fn content_units(&self) -> Vec<String> {
+        let ci = |a: &str, b: &str| a.eq_ignore_ascii_case(b);
+        let mut out: Vec<String> = self.addons.clone();
+        let mut tops: Vec<&str> = self
+            .dirs
+            .iter()
+            .map(String::as_str)
+            .chain(self.files.iter().map(|f| f.path.as_str()))
+            .map(|p| p.split('/').next().unwrap_or(p))
+            .collect();
+        tops.sort_unstable();
+        tops.dedup();
+        for t in tops {
+            let holds_addon = self
+                .addons
+                .iter()
+                .any(|a| paths::is_under(a, t, true) || paths::is_under(t, a, true));
+            if !holds_addon && !out.iter().any(|o| ci(o, t)) {
+                out.push(t.to_owned());
+            }
+        }
+        out.sort_by_key(|s| s.to_lowercase());
+        out
+    }
+
+    /// Total size and file count below every directory (recursive).
+    pub fn dir_sizes(&self) -> std::collections::BTreeMap<String, (u64, usize)> {
+        let mut out: std::collections::BTreeMap<String, (u64, usize)> =
+            self.dirs.iter().map(|d| (d.clone(), (0, 0))).collect();
+        for f in &self.files {
+            let mut p = paths::parent(&f.path);
+            while !p.is_empty() {
+                let e = out.entry(p.to_owned()).or_default();
+                e.0 += f.size;
+                e.1 += 1;
+                p = paths::parent(p);
+            }
+        }
+        out
+    }
 }
 
 impl RepoIndex {

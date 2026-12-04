@@ -203,6 +203,7 @@ pub async fn mirror_job(
         exact_match: selection.is_none(),
         selection,
         keep_extras: vec![],
+        skip: vec![],
         case_insensitive: false,
     };
     let (man, c3, p2) = (snap.manifest.clone(), clone.clone(), popts.clone());

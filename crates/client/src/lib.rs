@@ -20,7 +20,30 @@ use axs_sync::{
 };
 use axs_transport::{RateLimiter, Transport};
 
-pub use config::{AdminSettings, AppConfig, RepoConfig, RepoState, UiPrefs, UpdatePrefs};
+pub use config::{
+    AdminSettings, AppConfig, ContentSelection, RepoConfig, RepoState, UiPrefs, UpdatePrefs,
+};
+
+/// Plan options for a repository's content selection (no event).
+fn content_options(r: &RepoConfig) -> PlanOptions {
+    PlanOptions {
+        selection: None,
+        exact_match: r.exact_match,
+        keep_extras: r.keep_extras.clone(),
+        skip: r.content.skip.clone(),
+        case_insensitive: cfg!(windows),
+    }
+}
+
+/// Status of a repository with a partial selection: up to date when the
+/// selected content is unchanged since the last sync.
+fn selected_status(r: &RepoConfig, m: &axs_model::Manifest) -> Option<RepoStatus> {
+    if r.content.skip.is_empty() {
+        return None;
+    }
+    let stored = r.state.content_digest.as_deref()?;
+    (axs_sync::selection_digest(m, &content_options(r)) == stored).then_some(RepoStatus::Ok)
+}
 pub use dirs::DataDirs;
 
 #[derive(Debug, thiserror::Error)]
@@ -53,6 +76,19 @@ impl ClientError {
 }
 
 pub type Result<T> = std::result::Result<T, ClientError>;
+
+/// Size of a file or folder tree on disk (symlinks are not followed).
+pub fn disk_usage(p: &Path) -> u64 {
+    let Ok(md) = std::fs::symlink_metadata(p) else {
+        return 0;
+    };
+    if !md.is_dir() {
+        return md.len();
+    }
+    std::fs::read_dir(p)
+        .map(|rd| rd.flatten().map(|e| disk_usage(&e.path())).sum())
+        .unwrap_or(0)
+}
 
 pub fn now_ms() -> i64 {
     std::time::SystemTime::now()
@@ -304,7 +340,14 @@ impl Client {
         r2.state.last_check = Some(now_ms());
         let out = match res {
             Ok(snap) => {
-                let status = axs_sync::repo_status(r.state.revision, &snap.manifest);
+                r2.content.reconcile(&snap.manifest);
+                let mut status = axs_sync::repo_status(r.state.revision, &snap.manifest);
+                if status != RepoStatus::Ok {
+                    if let Some(s) = selected_status(&r2, &snap.manifest) {
+                        status = s;
+                        r2.state.revision = Some(snap.manifest.revision);
+                    }
+                }
                 r2.state.status = status;
                 r2.state.remote_revision = Some(snap.manifest.revision);
                 r2.state.last_error = None;
@@ -344,7 +387,7 @@ impl Client {
         events: EventFn,
         cancel: CancellationToken,
     ) -> Result<SyncOutcome> {
-        let r = self.repo(name)?.clone();
+        let mut r = self.repo(name)?.clone();
         let dest = req
             .destination
             .clone()
@@ -355,6 +398,9 @@ impl Client {
         std::fs::create_dir_all(&dest)?;
         let t = self.transport(&r)?;
         let snap = axs_sync::fetch_snapshot(&t, r.prefer_modern).await?;
+        if r.content.reconcile(&snap.manifest) {
+            self.save_repo(r.clone())?;
+        }
         let selection = match &req.event {
             Some(ev) => Some(
                 axs_sync::event_selection(&snap.manifest, ev)
@@ -366,6 +412,7 @@ impl Client {
             selection,
             exact_match: req.exact_match.unwrap_or(r.exact_match) && req.event.is_none(),
             keep_extras: r.keep_extras.clone(),
+            skip: r.content.skip.clone(),
             case_insensitive: cfg!(windows),
         };
         let mut cache = if req.deep {
@@ -431,12 +478,82 @@ impl Client {
             if req.event.is_none() {
                 r2.state.revision = Some(snap.manifest.revision);
                 r2.state.status = RepoStatus::Ok;
+                r2.state.content_digest = Some(axs_sync::selection_digest(
+                    &snap.manifest,
+                    // The selection this sync used.
+                    &content_options(&r),
+                ));
             }
             r2.state.remote_revision = Some(snap.manifest.revision);
             self.save_repo(r2)?;
         }
         outcome.report = Some(report);
         Ok(outcome)
+    }
+
+    /// Validate repository paths for local-file operations: sanitized and
+    /// skipped (so synced content is never touched).
+    fn skipped_paths(r: &RepoConfig, paths: &[String]) -> Result<Vec<String>> {
+        paths
+            .iter()
+            .map(|p| {
+                let s = axs_model::paths::sanitize_rel_path(p)
+                    .ok_or_else(|| ClientError::Invalid(format!("invalid path {p:?}")))?;
+                if !r.content.is_skipped(&s) {
+                    return Err(ClientError::Invalid(format!(
+                        "{s:?} is not excluded from {:?}",
+                        r.name
+                    )));
+                }
+                Ok(s)
+            })
+            .collect()
+    }
+
+    /// Bytes used on disk by these repository paths in the destination.
+    pub fn local_usage(&self, name: &str, paths: &[String]) -> Result<u64> {
+        let r = self.repo(name)?;
+        let Some(dest) = &r.destination else {
+            return Ok(0);
+        };
+        let mut total = 0;
+        for p in paths {
+            if let Some(s) = axs_model::paths::sanitize_rel_path(p) {
+                total += disk_usage(&axs_model::paths::join_rel(dest, &s));
+            }
+        }
+        Ok(total)
+    }
+
+    /// Delete the local copies of excluded content. Only paths covered by the
+    /// repository's skip list are accepted; with none, every skipped path is
+    /// purged. Returns the bytes freed.
+    pub fn purge(&self, name: &str, paths: &[String]) -> Result<u64> {
+        let r = self.repo(name)?.clone();
+        let dest = r.destination.clone().ok_or_else(|| {
+            ClientError::Invalid(format!("no destination folder set for {:?}", r.name))
+        })?;
+        let paths = if paths.is_empty() {
+            Self::skipped_paths(&r, &r.content.skip)?
+        } else {
+            Self::skipped_paths(&r, paths)?
+        };
+        let plan = axs_sync::purge_plan(&dest, r.state.revision.unwrap_or(0), &paths);
+        let freed: u64 = plan
+            .ops
+            .iter()
+            .map(|o| match o {
+                axs_sync::Op::Delete { path, .. } => {
+                    disk_usage(&axs_model::paths::join_rel(&dest, path))
+                }
+                _ => 0,
+            })
+            .sum();
+        let report = axs_sync::execute_deletes(&plan, &dest, Arc::new(|_| {}));
+        if let Some((p, e)) = report.failed.first() {
+            return Err(ClientError::Invalid(format!("{p}: {e}")));
+        }
+        Ok(freed)
     }
 
     /// Build a repository administered from this machine (legacy `-build`).
@@ -572,5 +689,140 @@ mod tests {
             .unwrap()
             .repos()
             .is_empty());
+    }
+}
+
+#[cfg(test)]
+mod content_tests {
+    use super::*;
+    use axs_model::{FileEntry, Manifest};
+
+    fn fe(path: &str, sha1: &str) -> FileEntry {
+        FileEntry {
+            path: path.into(),
+            size: 1,
+            sha1: sha1.into(),
+            blake3: String::new(),
+            zsync: false,
+            zip_size: None,
+        }
+    }
+
+    fn manifest(addons: &[&str]) -> Manifest {
+        let mut dirs = vec!["userconfig".to_owned()];
+        let mut files = vec![fe("userconfig/x.hpp", "u")];
+        for a in addons {
+            dirs.push((*a).into());
+            dirs.push(format!("{a}/addons"));
+            files.push(fe(&format!("{a}/addons/x.pbo"), a));
+        }
+        Manifest {
+            format: axs_model::MANIFEST_FORMAT.into(),
+            game: axs_model::GameId::Arma3,
+            name: "t".into(),
+            revision: 1,
+            build_date: 0,
+            content_updated: true,
+            connections: 1,
+            partial_transfer: true,
+            compressed_only: false,
+            block_size: 8192,
+            hidden_paths: vec![],
+            dirs,
+            files,
+            addons: addons.iter().map(|a| (*a).to_owned()).collect(),
+            events: vec![],
+            changelogs: vec![],
+            servers: vec![],
+            mods: vec![],
+            signature: None,
+        }
+    }
+
+    #[test]
+    fn new_units_follow_include_new() {
+        let m1 = manifest(&["@a", "@b"]);
+        let m2 = manifest(&["@a", "@b", "@c"]);
+        // First sight only records the units.
+        let mut c = ContentSelection {
+            include_new: false,
+            ..Default::default()
+        };
+        assert!(c.reconcile(&m1));
+        assert_eq!(c.known, ["@a", "@b", "userconfig"]);
+        assert!(c.skip.is_empty());
+        // A new addon is skipped and flagged.
+        c.reconcile(&m2);
+        assert_eq!(c.skip, ["@c"]);
+        assert_eq!(c.new_skipped, ["@c"]);
+        assert!(!c.reconcile(&m2), "stable once known");
+        // With include_new it is downloaded.
+        let mut c = ContentSelection::default();
+        c.reconcile(&m1);
+        c.reconcile(&m2);
+        assert!(c.skip.is_empty());
+        // Entries that vanished are dropped.
+        let mut c = ContentSelection {
+            skip: vec!["@b".into(), "@gone".into()],
+            ..Default::default()
+        };
+        c.reconcile(&m1);
+        assert_eq!(c.skip, ["@b"]);
+    }
+
+    #[test]
+    fn digest_ignores_skipped_changes() {
+        let mut r = RepoConfig::default();
+        r.content.skip = vec!["@b".into()];
+        let m1 = manifest(&["@a", "@b"]);
+        r.state.content_digest = Some(axs_sync::selection_digest(&m1, &content_options(&r)));
+        let mut m2 = m1.clone();
+        m2.revision = 2;
+        m2.files
+            .iter_mut()
+            .find(|f| f.path.starts_with("@b"))
+            .unwrap()
+            .sha1 = "new".into();
+        assert_eq!(selected_status(&r, &m2), Some(RepoStatus::Ok));
+        m2.files
+            .iter_mut()
+            .find(|f| f.path.starts_with("@a"))
+            .unwrap()
+            .sha1 = "new".into();
+        assert_eq!(selected_status(&r, &m2), None);
+    }
+
+    #[test]
+    fn old_config_without_content_loads() {
+        let r: RepoConfig = toml::from_str("name = \"x\"\nurl = \"https://h/r\"\n").unwrap();
+        assert!(r.content.include_new);
+        assert!(r.content.skip.is_empty());
+        let s = toml::to_string_pretty(&r).unwrap();
+        let back: RepoConfig = toml::from_str(&s).unwrap();
+        assert_eq!(back, r);
+    }
+
+    #[test]
+    fn purge_accepts_only_skipped_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("mods");
+        std::fs::create_dir_all(dest.join("@a/addons")).unwrap();
+        std::fs::create_dir_all(dest.join("@b/addons")).unwrap();
+        std::fs::write(dest.join("@b/addons/b.pbo"), b"12345").unwrap();
+        let mut c = Client::open(DataDirs::at(dir.path().join("cfg"))).unwrap();
+        let mut r = RepoConfig {
+            name: "R".into(),
+            url: "https://h/r".into(),
+            destination: Some(dest.clone()),
+            ..Default::default()
+        };
+        r.content.skip = vec!["@b".into()];
+        c.add_repo(r).unwrap();
+        assert!(c.purge("R", &["@a".into()]).is_err());
+        assert!(c.purge("R", &["../x".into()]).is_err());
+        assert_eq!(c.local_usage("R", &["@b".into()]).unwrap(), 5);
+        assert_eq!(c.purge("R", &[]).unwrap(), 5);
+        assert!(!dest.join("@b").exists());
+        assert!(dest.join("@a").exists());
     }
 }

@@ -80,6 +80,8 @@ fn main() {
             commands::repo_check,
             commands::repo_check_all,
             commands::repo_info,
+            commands::repo_content_save,
+            commands::repo_purge,
             commands::sync_plan,
             commands::sync_start,
             commands::sync_cancel,

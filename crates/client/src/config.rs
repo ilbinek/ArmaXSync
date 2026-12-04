@@ -110,6 +110,9 @@ pub struct RepoState {
     pub last_check: Option<i64>,
     pub last_sync: Option<i64>,
     pub last_error: Option<String>,
+    /// Fingerprint of the selected content at the last successful sync, used
+    /// when part of the repository is skipped.
+    pub content_digest: Option<String>,
 }
 
 impl Default for RepoState {
@@ -121,6 +124,7 @@ impl Default for RepoState {
             last_check: None,
             last_sync: None,
             last_error: None,
+            content_digest: None,
         }
     }
 }
@@ -155,8 +159,73 @@ pub struct RepoConfig {
     pub keep_extras: Vec<String>,
     /// Use the modern manifest when the server publishes one.
     pub prefer_modern: bool,
+    /// Which parts of the repository are downloaded.
+    pub content: ContentSelection,
     pub admin: Option<AdminSettings>,
     pub state: RepoState,
+}
+
+/// The user's choice of repository content to download.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct ContentSelection {
+    /// Repository-relative folders that are not downloaded. Their local
+    /// copies are neither updated nor deleted.
+    pub skip: Vec<String>,
+    /// Download content units (addons, top-level folders) that appear in the
+    /// repository later. When off, new units are added to `skip`.
+    pub include_new: bool,
+    /// Content units seen at the last check or sync.
+    pub known: Vec<String>,
+    /// Units skipped automatically because they were new (shown as "new").
+    pub new_skipped: Vec<String>,
+}
+
+impl Default for ContentSelection {
+    fn default() -> Self {
+        Self {
+            skip: vec![],
+            include_new: true,
+            known: vec![],
+            new_skipped: vec![],
+        }
+    }
+}
+
+impl ContentSelection {
+    /// Whether a repository path is skipped.
+    pub fn is_skipped(&self, path: &str) -> bool {
+        self.skip
+            .iter()
+            .any(|s| axs_model::paths::is_under(path, s, true))
+    }
+
+    /// Record the repository's current content units: new ones are skipped
+    /// when `include_new` is off, and entries that vanished are dropped.
+    /// Returns whether anything changed.
+    pub fn reconcile(&mut self, m: &axs_model::Manifest) -> bool {
+        let before = self.clone();
+        let units = m.content_units();
+        let has = |v: &[String], u: &str| v.iter().any(|k| k.eq_ignore_ascii_case(u));
+        if !self.known.is_empty() && !self.include_new {
+            for u in &units {
+                if !has(&self.known, u) && !self.is_skipped(u) {
+                    self.skip.push(u.clone());
+                    self.new_skipped.push(u.clone());
+                }
+            }
+        }
+        let exists = |p: &str| {
+            m.dirs.iter().any(|d| d.eq_ignore_ascii_case(p))
+                || m.files.iter().any(|f| f.path.eq_ignore_ascii_case(p))
+        };
+        self.skip.retain(|s| exists(s));
+        let skip = self.skip.clone();
+        self.new_skipped
+            .retain(|s| skip.iter().any(|k| k.eq_ignore_ascii_case(s)));
+        self.known = units;
+        *self != before
+    }
 }
 
 impl Default for RepoConfig {
@@ -179,6 +248,7 @@ impl Default for RepoConfig {
             accept_invalid_certs: false,
             keep_extras: vec![],
             prefer_modern: true,
+            content: ContentSelection::default(),
             admin: None,
             state: RepoState::default(),
         }

@@ -46,8 +46,9 @@ pub fn discover_for(p: &Profile) -> DiscoverOptions {
     }
 }
 
-/// Groups for a repository modset: one leaf per addon folder of the repo.
-pub fn repository_modset(repo: &str, manifest: &axs_model::Manifest) -> GroupNode {
+/// Groups for a repository modset: one leaf per addon folder of the repo,
+/// leaving out the folders under `skip` (content the user does not download).
+pub fn repository_modset(repo: &str, manifest: &axs_model::Manifest, skip: &[String]) -> GroupNode {
     GroupNode::Group {
         name: repo.to_owned(),
         modset: Some(ModsetRef::Repository {
@@ -56,6 +57,7 @@ pub fn repository_modset(repo: &str, manifest: &axs_model::Manifest) -> GroupNod
         children: manifest
             .addons
             .iter()
+            .filter(|a| !skip.iter().any(|s| axs_model::paths::is_under(a, s, true)))
             .map(|a| GroupNode::Addon {
                 name: axs_model::paths::file_name(a).to_owned(),
                 selected: true,
@@ -120,5 +122,27 @@ pub fn upsert_modset(groups: &mut Vec<GroupNode>, mut new: GroupNode) {
         groups[pos] = new;
     } else {
         groups.push(new);
+    }
+}
+
+#[cfg(test)]
+mod modset_tests {
+    use super::*;
+
+    #[test]
+    fn repository_modset_leaves_out_skipped_addons() {
+        let m: axs_model::Manifest = serde_json::from_value(serde_json::json!({
+            "format": axs_model::MANIFEST_FORMAT, "game": "arma3", "name": "t",
+            "revision": 1, "build_date": 0, "content_updated": true, "connections": 1,
+            "partial_transfer": true, "block_size": 8192, "files": [],
+            "addons": ["@a", "group/@b", "group/@c"]
+        }))
+        .unwrap();
+        let g = repository_modset("R", &m, &["GROUP/@b".into()]);
+        let GroupNode::Group { children, .. } = g else {
+            panic!()
+        };
+        let names: Vec<_> = children.iter().map(|c| c.name().to_owned()).collect();
+        assert_eq!(names, ["@a", "@c"]);
     }
 }

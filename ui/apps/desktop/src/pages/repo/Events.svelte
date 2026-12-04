@@ -1,10 +1,33 @@
 <script lang="ts">
-  import { Button, Skeleton, EmptyState, toast, toastError } from "@axs/kit";
-  import { CalendarDays, Download, Layers, CircleAlert, RotateCw } from "@lucide/svelte";
+  import { Button, Skeleton, EmptyState, Alert, toast, toastError } from "@axs/kit";
+  import { CalendarDays, Download, Layers, CircleAlert, RotateCw, TriangleAlert } from "@lucide/svelte";
   import { call, type RepoConfig, type RepoInfo } from "../../api";
-  import { app, loadProfile } from "../../store.svelte";
+  import { app, loadProfile, refresh } from "../../store.svelte";
+  import { buildTree, isSkipped, unskipPath } from "../../content";
 
-  let { repo, info, loading, error, onretry, ondownload }: { repo: RepoConfig; info: RepoInfo | null; loading: boolean; error: string | null; onretry: () => void; ondownload: (event: string) => void } = $props();
+  let { repo, info, loading, error, onretry, onsaved, ondownload }: { repo: RepoConfig; info: RepoInfo | null; loading: boolean; error: string | null; onretry: () => void; onsaved: () => void; ondownload: (event: string) => void } = $props();
+
+  const skip = $derived(info?.content.skip ?? repo.content.skip);
+  /** Addon paths of an event's required addons that the content selection excludes. */
+  function excluded(ev: RepoInfo["events"][number]): string[] {
+    if (!info) return [];
+    const names = new Set(ev.addons.filter((a) => !a.optional).map((a) => a.name.toLowerCase()));
+    return info.addon_paths.filter((p) => names.has(p.split("/").pop()!.toLowerCase()) && isSkipped(skip, p));
+  }
+
+  async function include(paths: string[]) {
+    if (!info) return;
+    const tree = buildTree(info.tree, info.size);
+    const next = paths.reduce((s, p) => unskipPath(tree, s, p), [...skip]);
+    try {
+      await call("repo_content_save", { name: repo.name, skip: next, include_new: info.content.include_new });
+      await refresh();
+      onsaved();
+      toast(`${paths.length} addon${paths.length === 1 ? "" : "s"} will be downloaded again`);
+    } catch (e) {
+      toastError(e);
+    }
+  }
 
   async function addModset(ev: string) {
     try {
@@ -28,6 +51,7 @@
     {#each info.events as e (e.name)}
       {@const req = e.addons.filter((a) => !a.optional)}
       {@const opt = e.addons.filter((a) => a.optional)}
+      {@const off = excluded(e)}
       <article class="card ev">
         <header>
           <div class="grow">
@@ -35,6 +59,12 @@
             {#if e.description}<p class="muted small">{e.description}</p>{/if}
           </div>
         </header>
+        {#if off.length}
+          <Alert tone="warn" icon={TriangleAlert}>
+            {off.length} required addon{off.length === 1 ? " is" : "s are"} excluded from your content selection: {off.map((p) => p.split("/").pop()).join(", ")}.
+            <Button size="sm" onclick={() => include(off)}>Include {off.length === 1 ? "it" : "them"}</Button>
+          </Alert>
+        {/if}
         <div class="xs eyebrow">{req.length} required{opt.length ? ` · ${opt.length} optional` : ""}</div>
         <div class="chips">
           {#each req as a}<span class="chip mono">{a.name}</span>{/each}

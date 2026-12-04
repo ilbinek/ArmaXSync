@@ -3,11 +3,13 @@
   import { Package, Server as ServerIcon, Star, CircleAlert, RotateCw, Layers } from "@lucide/svelte";
   import { call, type RepoConfig, type RepoInfo } from "../../api";
   import { app, saveConfig, loadProfile } from "../../store.svelte";
+  import { isSkipped } from "../../content";
 
   let { repo, info, loading, error, onretry }: { repo: RepoConfig; info: RepoInfo | null; loading: boolean; error: string | null; onretry: () => void } = $props();
 
   let filter = $state("");
   const addons = $derived((info?.addons ?? []).filter((a) => a.toLowerCase().includes(filter.toLowerCase())));
+  const excluded = $derived(new Set((info?.addon_paths ?? []).filter((p) => isSkipped(info?.content.skip ?? [], p)).map((p) => p.split("/").pop()!.toLowerCase())));
   const favs = $derived(app.state?.config.favorite_servers ?? []);
   const isFav = (h: string, p: number) => favs.some((f) => f.host === h && f.port === p);
 
@@ -55,7 +57,7 @@
       {:else if info}
         {#if info.addons.length > 12}<input type="search" placeholder="Filter addons…" bind:value={filter} />{/if}
         <div class="chips">
-          {#each addons as a}<span class="chip mono">{a}</span>{:else}<span class="muted small">No addons.</span>{/each}
+          {#each addons as a}<span class="chip mono" class:off={excluded.has(a.toLowerCase())} title={excluded.has(a.toLowerCase()) ? "Excluded from download (Content tab)" : undefined}>{a}</span>{:else}<span class="muted small">No addons.</span>{/each}
         </div>
       {/if}
     </Section>
@@ -95,5 +97,6 @@
   .cols { display: grid; grid-template-columns: minmax(0, 3fr) minmax(0, 2fr); gap: 16px; align-items: start; }
   @media (max-width: 1050px) { .cols { grid-template-columns: 1fr; } }
   .chips { max-height: 320px; overflow: auto; }
+  .chip.off { opacity: .45; text-decoration: line-through; }
   .chip.mono { font-family: var(--mono); font-size: 12px; }
 </style>

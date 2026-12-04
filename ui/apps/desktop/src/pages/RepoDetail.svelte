@@ -1,11 +1,12 @@
 <script lang="ts">
   import { onMount } from "svelte";
   import { PageHeader, Tabs, Button, Badge, EmptyState, Alert, Menu, ago, confirmDialog, navigate, toastError, errorText } from "@axs/kit";
-  import { Database, Download, RefreshCw, X, LayoutDashboard, CalendarDays, History, Settings2, Server as ServerIcon, FolderOpen, Trash2, Link } from "@lucide/svelte";
+  import { Database, Download, RefreshCw, X, LayoutDashboard, CalendarDays, History, Settings2, Server as ServerIcon, FolderOpen, Trash2, Link, FolderTree } from "@lucide/svelte";
   import { call, openPath, type RepoInfo } from "../api";
   import { app, refresh, startSync, cancelSync, checkRepo } from "../store.svelte";
   import Overview from "./repo/Overview.svelte";
   import SyncTab from "./repo/SyncTab.svelte";
+  import Content from "./repo/Content.svelte";
   import Events from "./repo/Events.svelte";
   import Changelog from "./repo/Changelog.svelte";
   import RepoSettings from "./repo/RepoSettings.svelte";
@@ -108,6 +109,7 @@
       items={[
         { id: "overview", label: "Overview", icon: LayoutDashboard },
         { id: "sync", label: "Synchronize", icon: Download },
+        { id: "content", label: "Content", icon: FolderTree, count: repo.content.skip.length || undefined },
         { id: "events", label: "Events", icon: CalendarDays, count: info?.events.length },
         { id: "changelog", label: "Changelog", icon: History },
         { id: "settings", label: "Settings", icon: Settings2 },
@@ -118,9 +120,11 @@
     {#if tab === "overview"}
       <Overview {repo} {info} loading={loadingInfo} error={infoError} onretry={loadInfo} />
     {:else if tab === "sync"}
-      <SyncTab {repo} {info} />
+      <SyncTab {repo} {info} onchoose={() => (tab = "content")} />
+    {:else if tab === "content"}
+      <Content {repo} {info} loading={loadingInfo} error={infoError} onretry={loadInfo} onsaved={loadInfo} />
     {:else if tab === "events"}
-      <Events {repo} {info} loading={loadingInfo} error={infoError} onretry={loadInfo} ondownload={(e) => { tab = "sync"; sync(e); }} />
+      <Events {repo} {info} loading={loadingInfo} error={infoError} onretry={loadInfo} onsaved={loadInfo} ondownload={(e) => { tab = "sync"; sync(e); }} />
     {:else if tab === "changelog"}
       <Changelog {info} loading={loadingInfo} error={infoError} onretry={loadInfo} />
     {:else if tab === "settings"}

@@ -262,6 +262,18 @@ pub async fn execute(
     report
 }
 
+/// Run only the deletions of a plan (no network), e.g. a purge plan.
+pub fn execute_deletes(plan: &SyncPlan, root: &Path, events: EventFn) -> ExecReport {
+    let mut report = ExecReport::default();
+    for op in &plan.ops {
+        delete_op(root, op, &events, &mut report);
+    }
+    events(SyncEvent::Finished {
+        report: report.clone(),
+    });
+    report
+}
+
 fn delete_op(root: &Path, op: &Op, events: &EventFn, report: &mut ExecReport) {
     let Op::Delete { path, dir } = op else { return };
     let abs = join_rel(root, path);

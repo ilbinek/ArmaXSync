@@ -61,6 +61,18 @@ armaxsync modset "Main Repo" --event "Sunday Op"
 armaxsync launch --server "Main Server" --dry-run
 ```
 
+### Choosing what to download
+
+You don't have to download a whole repository. Exclude any addon or folder, and every sync (manual, automatic, *Sync & launch*) leaves it alone: it is not downloaded, updated or deleted. In the desktop app, use the repository's **Content** tab. From the CLI:
+
+```sh
+armaxsync repo content "Main Repo"                    # folder tree: [x] downloaded, [ ] excluded, [~] partly
+armaxsync repo skip "Main Repo" @cup_terrains_maps @rhsafrf/optionals
+armaxsync repo unskip "Main Repo" @rhsafrf/optionals
+armaxsync repo set "Main Repo" --include-new false    # addons added to the repository later stay excluded
+armaxsync repo purge "Main Repo"                      # delete local copies of excluded folders
+```
+
 Legacy command lines are still accepted: `-sync <repo> <dest> <true|false>`, `-build <repo>`, `-check <repo>` and `-extract <src> <dst>`.
 
 **Exit codes:**
